@@ -8,7 +8,7 @@ application never runs as root; every privileged action goes through `ohctl`.
 | Component | Responsibility |
 | --- | --- |
 | nginx | Serves sites and the panel, terminates TLS, speaks HTTP/1.1, HTTP/2 and HTTP/3 |
-| PHP-FPM | One pool per PHP version for sites, one dedicated pool for the panel |
+| PHP-FPM | One pool per site, running as that site's Linux user, plus one dedicated pool for the panel |
 | MariaDB 12.3 | Panel database and per-site databases |
 | Valkey | Sessions, cache, queues and rate limiting (RESP compatible, no Redis packages) |
 | rclone | The only backup transport |
@@ -36,14 +36,66 @@ application never runs as root; every privileged action goes through `ohctl`.
   sites-available/openhosting.conf
   <enabled-dir>/00-openhosting.conf
   <enabled-dir>/<domain>.conf
-/home/<site-user>/
-  htdocs/<domain>/
-  logs/<domain>.access.log, <domain>.error.log
+/home/<site-user>/            0700
+  htdocs/<domain>/<root-directory>/
+  logs/<domain>.access.log, <domain>.error.log, php-error.log
   backups/
   tmp/
 /var/lib/openhosting/state/    installer stage markers
 /var/log/openhosting/          install, panel and per-site logs
 ```
+
+## Per-site isolation
+
+Every site is a Linux user, the CloudPanel model. `ohctl site:add:php` derives
+the account from the domain (`example.com` → `example-com`) unless
+`--site-user` names an existing site account, then lays out:
+
+```
+/home/<site-user>/                0700  <site-user>:<site-user>
+  htdocs/<domain>/<root-directory> 0750  document root nginx serves
+  logs/                            0750  php-error.log lives here too
+  tmp/                             0750  session.save_path, upload_tmp_dir
+  backups/                         0750
+/etc/php/<version>/fpm/pool.d/<domain>.conf   user = <site-user>
+/etc/php/<version>/fpm/pool.d/openhosting.conf  the panel pool, runs as openhosting
+```
+
+The pool is named after the **domain**, not after the account: reusing one site
+user for several sites is allowed, and each site still needs its own document
+root and loopback port.
+
+Isolation needs all three parts at once - the pool's `user`, the `0700` home and
+`php_admin_value[open_basedir] = /home/<site-user>:/tmp:/usr/share/php`. Any one
+of them alone leaks: a shared pool user writes files as whoever the pool says,
+and an unbounded `open_basedir` lets that user read other homes with the same uid.
+
+Accounts are never "repaired". Before a site is attached to an existing account
+`LinuxUser::assertUsable()` requires a uid of at least 1000, a primary group with
+the account's own name and a home exactly `/home/<site-user>`; a mismatch is a
+hard error, because adopting `root` or a service account is privilege escalation.
+
+## Site provisioning order
+
+`SiteProvisioner::apply()` is transactional:
+
+1. validate domain, site user, PHP version, root directory and port;
+2. refuse to continue when nginx or `php<version>-fpm` is missing;
+3. `useradd --create-home` (or reuse a verified site account), password only
+   through `chpasswd` on stdin, optional `authorized_keys`;
+4. create the home skeleton and `chown -R` it to the site user;
+5. render `resources/fpm/pool.tpl` to `<domain>.conf`, then `php-fpm -t` and
+   `systemctl reload php<version>-fpm` - a rejected pool is deleted again;
+6. write a 1-day self-signed placeholder when the domain has no certificate,
+   render the vhost, symlink it into the enabled directory, `nginx -t`, retry
+   without QUIC when the module is not loaded, then reload;
+7. confirm with `nginx -T` that the hostname is really served;
+8. on any failure: remove the pool, restore the previous vhost and link, reload
+   the configuration nginx had before, and leave a freshly created account in
+   place so a re-run continues instead of deleting a home directory.
+
+Ports come from `sites.php_fpm_port` (unique) **and** from `ss -ltn`: a pool
+created by hand has no row, so the database alone cannot prove a port is free.
 
 ## Request flow
 

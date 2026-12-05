@@ -16,7 +16,7 @@ Ports: MariaDB `13306`, Valkey `16379`.
 
 | Suite | Command | What it covers |
 | --- | --- | --- |
-| PHP unit | `composer test` | Domain validation, vhost rendering, `.env` parsing, engine gate, migration runner |
+| PHP unit | `composer test` | Domain validation, vhost rendering, site provisioning (user, pool, vhost), `.env` parsing, engine gate, migration runner |
 | Static analysis | `composer analyse` | PHPStan level 8 on `src/` |
 | Code style | `composer cs` | PHP-CS-Fixer, PSR-12 plus strict types |
 | Installer | `docker run --rm -v "$PWD:/mnt" -w /mnt bats/bats:latest tests/installer` | Installer library functions, HTTP/3 detection, vhost invariants |
@@ -99,6 +99,36 @@ Ports: MariaDB `13306`, Valkey `16379`.
   of trusting apt's package auto-start
 - `--panel-port`, `--dry-run`, `--no-swap` and friends are parsed correctly
 
+## Site provisioning tests
+
+`tests/Unit/SiteProvisionerTest.php`, `LinuxUserTest.php`, `PhpFpmTest.php` and
+`PortAllocatorTest.php` drive `ohctl site:add:php` end to end against a recording
+`CommandRunner` and temporary directories (`useradd`, `getent`, `chpasswd`,
+`php-fpm`, `systemctl` and nginx are never executed):
+
+- the account is created with `--create-home`, a 0700 home and a locked password
+  unless one was supplied; the password reaches `chpasswd` on stdin only and no
+  recorded command contains it
+- an existing site account is reused (with the shared-uid warning), while a uid
+  below 1000, a foreign home or a foreign primary group is refused
+- `htdocs/<domain>/<root-directory>`, `logs`, `tmp` and `backups` are created and
+  `chown -R`ed to the site user; SSH keys are appended once, 0600, and garbage is
+  rejected
+- the pool is rendered with `user`/`group` = site user, the loopback port, the
+  document root and an `open_basedir` bounded to the home; `php-fpm -t` runs
+  before the service reload and a rejected pool is deleted again
+- the vhost points at the pool port, is symlinked into the enabled directory and
+  confirmed through `nginx -T`
+- a rejected vhost removes the pool, restores the previous vhost and symlink,
+  reloads the old configuration and leaves a freshly created account in place
+- a missing `php<version>-fpm` fails before anything is touched
+- ports skip both `sites.php_fpm_port` values and `ss -ltn` listeners, survive an
+  unavailable `ss`, and fail with a clear message when the range is exhausted
+
+`TemplateTest` covers the shared `{{placeholder}}` engine: booleans render as
+`true`/`false`, a missing variable names the template, and a value that smuggles
+in another placeholder is rejected instead of reaching nginx.
+
 ## Dashboard domain tests
 
 `tests/Unit/PanelDomainTest.php` drives the whole `ohctl panel:domain:set`
@@ -134,8 +164,13 @@ sudo bash install.sh --dry-run --verbose     # no changes
 sudo bash install.sh                         # install
 sudo bash install.sh --update                # idempotent update
 sudo ohctl db:migrate                        # expect: schema is up to date
-sudo ohctl site:render --domain=example.com --site-user=example-com \
-  --root=/home/example-com/htdocs/example.com --php=8.6
+sudo ohctl site:render --domain=example.com --root=/home/example-com/htdocs/example.com --php=8.6
+sudo ohctl site:add:php --domain=site1.example.com --ssh-key=/root/site1.pub
+getent passwd site1-example-com             # uid >= 1000, home /home/site1-example-com
+stat -c '%a %U %n' /home/site1-example-com  # 700 site1-example-com
+sudo -u site1-example-com ls /home | head  # permission denied for other homes
+curl -kI https://site1.example.com/         # served by its own pool
+ls /etc/php/*/fpm/pool.d/site1.example.com.conf
 nginx -t
 curl -kI https://127.0.0.1:8443/
 ls -l /run/php/openhosting.sock                  # owner == the nginx worker account

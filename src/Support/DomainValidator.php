@@ -14,6 +14,12 @@ final class DomainValidator
 {
     public const DEFAULT_PHP = '8.6';
 
+    /** Minimum length of a site-user password (`chpasswd` receives it). */
+    public const MIN_PASSWORD_LENGTH = 12;
+
+    /** Public directory that nginx serves; one path segment below the domain. */
+    public const DEFAULT_ROOT_DIRECTORY = 'public';
+
     /** @var list<string> */
     public const PHP_VERSIONS = ['8.2', '8.3', '8.4', '8.5', '8.6'];
 
@@ -108,6 +114,62 @@ final class DomainValidator
         }
 
         return $candidate;
+    }
+
+    /**
+     * Password for a new site user. It travels to `chpasswd` on stdin, so a
+     * colon or a newline would corrupt the record and is rejected here.
+     */
+    public static function assertSiteUserPassword(string $password, ?string $siteUser = null): string
+    {
+        if (strlen($password) < self::MIN_PASSWORD_LENGTH) {
+            throw new \InvalidArgumentException(sprintf(
+                'The site-user password must be at least %d characters long.',
+                self::MIN_PASSWORD_LENGTH,
+            ));
+        }
+
+        if (strlen($password) > 128) {
+            throw new \InvalidArgumentException('The site-user password must not be longer than 128 characters.');
+        }
+
+        if (preg_match('/[\x00-\x1f\x7f:]/', $password) === 1) {
+            throw new \InvalidArgumentException('The site-user password must not contain control characters or a colon.');
+        }
+
+        if (preg_match('/[A-Za-z]/', $password) !== 1 || preg_match('/[^A-Za-z]/', $password) !== 1) {
+            throw new \InvalidArgumentException('The site-user password must mix letters with digits or symbols.');
+        }
+
+        if ($siteUser !== null && $siteUser !== '' && stripos($password, $siteUser) !== false) {
+            throw new \InvalidArgumentException('The site-user password must not contain the site user name.');
+        }
+
+        return $password;
+    }
+
+    /**
+     * Public directory inside the site root. Exactly one path segment, so the
+     * document root can never be pointed outside `/home/<site-user>/htdocs`.
+     */
+    public static function isValidRootDirectory(string $directory): bool
+    {
+        if ($directory === '.' || $directory === '..') {
+            return false;
+        }
+
+        return preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/', $directory) === 1;
+    }
+
+    public static function assertRootDirectory(string $directory): string
+    {
+        $normalised = trim(trim($directory), '/');
+
+        if (!self::isValidRootDirectory($normalised)) {
+            throw new \InvalidArgumentException(sprintf('Invalid root directory: "%s".', $directory));
+        }
+
+        return $normalised;
     }
 
     public static function isValidDatabaseName(string $name): bool

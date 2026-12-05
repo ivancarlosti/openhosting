@@ -27,6 +27,33 @@ The first line of a rendered vhost is a JSON comment:
 
 The panel reads it to prefill the wizard when a vhost is edited by hand.
 
+## PHP-FPM pool template
+
+`resources/fpm/pool.tpl` is the second half of a site template: the vhost alone
+only produces a 502. It is one pool per site, rendered by `PhpFpm` to
+`/etc/php/<version>/fpm/pool.d/<domain>.conf`:
+
+| Placeholder | Value |
+| --- | --- |
+| `{{pool_name}}` | Pool name, the domain |
+| `{{site_user}}` | `user =` and `group =`, so the workers run as the site account |
+| `{{php_fpm_port}}` | `listen = 127.0.0.1:<port>`, the port the vhost proxies to |
+| `{{document_root}}` | `chdir =`, the directory the pool starts in |
+| `{{log_directory}}` | `php_error.log` path (`/home/<site-user>/logs`) |
+| `{{tmp_directory}}` | `session.save_path`, `sys_temp_dir`, `upload_tmp_dir` |
+| `{{open_basedir}}` | `/home/<site-user>:/tmp:/usr/share/php` |
+
+Rules:
+
+1. `user`/`group` are the site user, never `www-data`: the account boundary is
+   what makes the pool mean anything.
+2. `listen` is loopback only (`listen.allowed_clients = 127.0.0.1`), so the pool
+   is reachable from nginx and from nothing else.
+3. `open_basedir` stays inside the site home (plus `/tmp` and `/usr/share/php`);
+   widening it to `/` or `/home` silently undoes the isolation.
+4. Every rendered pool is validated with `php-fpm -t` before the service is
+   reloaded and removed again if php-fpm refuses it.
+
 ## HTTP/3 contract
 
 Every template renders HTTP/3 **on** by default:
@@ -72,9 +99,12 @@ without a loaded `http_v3` module rejects both.
 ## Example render
 
 ```bash
+# The full site: account, home, pool, vhost, reload
+sudo ohctl site:add:php --domain=example.com
+
+# Just the vhost, on stdout, for review
 sudo ohctl site:render \
   --domain=example.com \
-  --site-user=example-com \
   --root=/home/example-com/htdocs/example.com \
   --php=8.6 \
   --php-fpm-port=9001

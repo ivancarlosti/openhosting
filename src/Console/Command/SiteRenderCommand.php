@@ -21,7 +21,7 @@ final class SiteRenderCommand extends Command
     {
         $this
             ->addOption('domain', null, InputOption::VALUE_REQUIRED, 'Primary domain of the site')
-            ->addOption('site-user', null, InputOption::VALUE_REQUIRED, 'Linux user that owns the site')
+            ->addOption('site-user', null, InputOption::VALUE_REQUIRED, 'Linux user that owns the site (default: derived from the domain)')
             ->addOption('root', null, InputOption::VALUE_REQUIRED, 'Document root, for example /home/acme/htdocs/acme.com')
             ->addOption('php', null, InputOption::VALUE_REQUIRED, 'PHP version (8.2 - 8.6)', DomainValidator::DEFAULT_PHP)
             ->addOption('php-fpm-port', null, InputOption::VALUE_REQUIRED, 'Port of the site PHP-FPM pool', '9000')
@@ -35,15 +35,13 @@ final class SiteRenderCommand extends Command
         $io = new SymfonyStyle($input, $output);
 
         try {
-            $domain = $this->requiredString($input, 'domain');
-            $siteUser = $this->requiredString($input, 'site-user');
+            $domain = DomainValidator::assertDomain($this->requiredString($input, 'domain'));
+            $siteUser = $this->siteUser($input, $domain);
             $root = $this->requiredString($input, 'root');
             $phpVersion = $this->requiredString($input, 'php');
             $phpFpmPort = $this->requiredString($input, 'php-fpm-port');
             $rootDirectory = $this->requiredString($input, 'root-directory');
             $template = $this->requiredString($input, 'template');
-
-            DomainValidator::assertSiteUser($siteUser);
 
             $renderer = new VhostRenderer(dirname(__DIR__, 3) . '/resources/vhosts');
 
@@ -67,6 +65,17 @@ final class SiteRenderCommand extends Command
 
             return Command::FAILURE;
         }
+    }
+
+    private function siteUser(InputInterface $input, string $domain): string
+    {
+        $value = $input->getOption('site-user');
+
+        if (!is_string($value) || trim($value) === '') {
+            return DomainValidator::siteUserFromDomain($domain);
+        }
+
+        return DomainValidator::assertSiteUser(trim($value));
     }
 
     private function requiredString(InputInterface $input, string $name): string

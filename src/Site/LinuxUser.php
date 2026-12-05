@@ -1,0 +1,289 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenHosting\Site;
+
+use OpenHosting\Support\DomainValidator;
+use OpenHosting\System\CommandResult;
+use OpenHosting\System\CommandRunner;
+use OpenHosting\System\SymfonyCommandRunner;
+use RuntimeException;
+
+/**
+ * One Linux account per site, the CloudPanel model: the account owns the site
+ * files and is the user the site's PHP-FPM pool runs as.
+ *
+ * Reuse is allowed (CloudPanel lets one site user own several sites) but only
+ * for a real site account: an ordinary uid, its own primary group and a home
+ * exactly below `$homeBase`. Anything else - `root`, a service account, a home
+ * somewhere else - is refused instead of quietly repaired, because "repairing"
+ * an account is how a panel turns into a privilege escalation.
+ */
+final class LinuxUser
+{
+    public const MIN_UID = 1000;
+
+    private const HOST_KEY_TYPES = 'ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com';
+
+    public function __construct(
+        private readonly CommandRunner $runner = new SymfonyCommandRunner(),
+        private readonly string $homeBase = '/home',
+        private readonly string $shell = '/bin/bash',
+        private readonly string $useradd = '/usr/sbin/useradd',
+        private readonly string $usermod = '/usr/sbin/usermod',
+        private readonly string $chpasswd = '/usr/sbin/chpasswd',
+        private readonly string $chown = '/usr/bin/chown',
+        private readonly string $getent = '/usr/bin/getent',
+        private readonly string $id = '/usr/bin/id',
+    ) {
+    }
+
+    public function homeDirectory(string $siteUser): string
+    {
+        return rtrim($this->homeBase, '/') . '/' . DomainValidator::assertSiteUser($siteUser);
+    }
+
+    /**
+     * @return array{uid: int, gid: int, home: string, shell: string}|null
+     */
+    public function account(string $siteUser): ?array
+    {
+        $result = $this->runner->run([$this->getent, 'passwd', DomainValidator::assertSiteUser($siteUser)]);
+
+        if (!$result->successful()) {
+            return null;
+        }
+
+        $fields = explode(':', trim($result->output));
+
+        if (count($fields) < 7) {
+            return null;
+        }
+
+        return [
+            'uid' => (int) $fields[2],
+            'gid' => (int) $fields[3],
+            'home' => $fields[5],
+            'shell' => $fields[6],
+        ];
+    }
+
+    public function exists(string $siteUser): bool
+    {
+        return $this->account($siteUser) !== null;
+    }
+
+    public function primaryGroup(string $siteUser): ?string
+    {
+        $result = $this->runner->run([$this->id, '-gn', DomainValidator::assertSiteUser($siteUser)]);
+
+        if (!$result->successful()) {
+            return null;
+        }
+
+        $group = trim($result->output);
+
+        return $group === '' ? null : $group;
+    }
+
+    /**
+     * Refuse to adopt an account that is not a site account. Called before a
+     * site is attached to an existing user, never to "fix" that user.
+     */
+    public function assertUsable(string $siteUser): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $account = $this->account($siteUser);
+
+        if ($account === null) {
+            return;
+        }
+
+        if ($account['uid'] < self::MIN_UID) {
+            throw new RuntimeException(sprintf(
+                'Refusing to use "%s" as a site user: uid %d belongs to a system account.',
+                $siteUser,
+                $account['uid'],
+            ));
+        }
+
+        $expectedHome = $this->homeDirectory($siteUser);
+
+        if (rtrim($account['home'], '/') !== $expectedHome) {
+            throw new RuntimeException(sprintf(
+                'Refusing to use "%s" as a site user: its home is "%s", not "%s".',
+                $siteUser,
+                $account['home'],
+                $expectedHome,
+            ));
+        }
+
+        $group = $this->primaryGroup($siteUser);
+
+        if ($group !== $siteUser) {
+            throw new RuntimeException(sprintf(
+                'Refusing to use "%s" as a site user: its primary group is "%s", not "%s".',
+                $siteUser,
+                $group ?? 'unknown',
+                $siteUser,
+            ));
+        }
+    }
+
+    /**
+     * Create the account, or reuse an existing site account.
+     *
+     * @param list<string>          $sshKeys public keys or paths to files with keys
+     * @param callable(string):void $log
+     *
+     * @return bool true when the account was created, false when it was reused
+     */
+    public function create(string $siteUser, ?string $password, array $sshKeys, callable $log): bool
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+
+        if ($this->exists($siteUser)) {
+            $this->assertUsable($siteUser);
+            $log(sprintf(
+                'Reusing the existing site user "%s"; every site of this user shares one uid and can read the others\' files.',
+                $siteUser,
+            ));
+
+            return false;
+        }
+
+        $this->run(
+            [
+                $this->useradd,
+                '--create-home',
+                // Guarantees the primary group is named after the account, which
+                // assertUsable() checks before a later site reuses this user.
+                '--user-group',
+                '--home-dir',
+                $this->homeDirectory($siteUser),
+                '--shell',
+                $this->shell,
+                '--comment',
+                'OpenHosting site',
+                $siteUser,
+            ],
+            sprintf('create the site user "%s"', $siteUser),
+        );
+
+        if ($password !== null) {
+            // The password only ever travels on stdin: an argument would show
+            // up in /proc/<pid>/cmdline and in the caller's shell history.
+            $this->run(
+                [$this->chpasswd],
+                sprintf('set the password of "%s"', $siteUser),
+                $siteUser . ':' . $password . "\n",
+            );
+        } else {
+            $this->run([$this->usermod, '--lock', $siteUser], sprintf('lock the site user "%s"', $siteUser));
+            $log(sprintf('The site user "%s" has no password; add an SSH key to enable SFTP/SSH.', $siteUser));
+        }
+
+        foreach ($sshKeys as $key) {
+            $this->installSshKey($siteUser, $key);
+        }
+
+        return true;
+    }
+
+    /**
+     * Home skeleton for a site: `htdocs/<domain>/<root-directory>`, `logs`,
+     * `tmp` and `backups`, owned by the site user, with a 0700 home so the uid
+     * boundary is real and not just cosmetic.
+     *
+     * @return string document root handed to nginx
+     */
+    public function createSkeleton(string $siteUser, string $domain, string $rootDirectory): string
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $domain = DomainValidator::assertDomain($domain);
+        $rootDirectory = DomainValidator::assertRootDirectory($rootDirectory);
+
+        $home = $this->homeDirectory($siteUser);
+        $this->ensureDirectory($home, 0700);
+
+        foreach (['htdocs', 'logs', 'tmp', 'backups'] as $directory) {
+            $this->ensureDirectory($home . '/' . $directory, 0750);
+        }
+
+        $documentRoot = $home . '/htdocs/' . $domain . '/' . $rootDirectory;
+        $this->ensureDirectory($documentRoot, 0750);
+
+        $this->run([$this->chown, '-R', $siteUser . ':' . $siteUser, $home], sprintf('chown the home directory of "%s"', $siteUser));
+
+        return $documentRoot;
+    }
+
+    public function installSshKey(string $siteUser, string $key): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+
+        foreach ($this->readKeys($key) as $line) {
+            if (preg_match('/^(' . self::HOST_KEY_TYPES . ')\s+[A-Za-z0-9+\/=]+(?:\s+.*)?$/', $line) !== 1) {
+                throw new RuntimeException('Refusing to install an SSH key that is not a valid OpenSSH public key.');
+            }
+
+            $path = $this->homeDirectory($siteUser) . '/.ssh/authorized_keys';
+            $directory = dirname($path);
+            $this->ensureDirectory($directory, 0700);
+
+            $existing = is_file($path) ? (string) file_get_contents($path) : '';
+
+            if (!str_contains($existing, $line)) {
+                $separator = $existing === '' || str_ends_with($existing, "\n") ? '' : "\n";
+                file_put_contents($path, $existing . $separator . $line . "\n");
+            }
+
+            chmod($path, 0600);
+            $this->run([$this->chown, $siteUser . ':' . $siteUser, $directory, $path], sprintf('hand "%s" to the site user "%s"', $path, $siteUser));
+        }
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function readKeys(string $key): array
+    {
+        $candidate = trim($key);
+
+        if ($candidate !== '' && is_file($candidate)) {
+            $contents = (string) file_get_contents($candidate);
+            $lines = preg_split('/\R/', $contents) ?: [];
+
+            return array_values(array_filter(
+                array_map('trim', $lines),
+                static fn (string $line): bool => $line !== '' && !str_starts_with($line, '#'),
+            ));
+        }
+
+        return $candidate === '' ? [] : [$candidate];
+    }
+
+    /**
+     * @param list<string> $command
+     */
+    private function run(array $command, string $action, ?string $input = null): CommandResult
+    {
+        $result = $this->runner->run($command, $input);
+
+        if (!$result->successful()) {
+            throw new RuntimeException(sprintf('Unable to %s (%s).', $action, $result->describe()));
+        }
+
+        return $result;
+    }
+
+    private function ensureDirectory(string $path, int $mode): void
+    {
+        if (!is_dir($path) && !@mkdir($path, $mode, true) && !is_dir($path)) {
+            throw new RuntimeException(sprintf('Unable to create directory "%s".', $path));
+        }
+
+        chmod($path, $mode);
+    }
+}

@@ -115,4 +115,43 @@ final class DomainValidatorTest extends TestCase
 
         DomainValidator::assertPhpVersion('7.4');
     }
+
+    public function testSiteUserPasswordsMustBeLongAndMixedAndSurviveChpasswd(): void
+    {
+        self::assertSame(
+            'correct horse battery 42',
+            DomainValidator::assertSiteUserPassword('correct horse battery 42', 'example-com'),
+        );
+
+        self::assertFalse(self::passwordAccepted('too-short1'));
+        self::assertFalse(self::passwordAccepted('onlylettersandnothingelse'));
+        self::assertFalse(self::passwordAccepted('1234567890123'));
+        self::assertFalse(self::passwordAccepted("with\nnewline-and-digits"));
+        self::assertFalse(self::passwordAccepted('with:colon-and-digits'));
+        self::assertFalse(self::passwordAccepted('example-com-password1', 'example-com'));
+    }
+
+    public function testRootDirectoriesAreASinglePathSegment(): void
+    {
+        self::assertTrue(DomainValidator::isValidRootDirectory('public'));
+        self::assertTrue(DomainValidator::isValidRootDirectory('web.root-2'));
+        self::assertSame('public', DomainValidator::assertRootDirectory('/public/'));
+
+        self::assertFalse(DomainValidator::isValidRootDirectory('..'));
+        self::assertFalse(DomainValidator::isValidRootDirectory('.'));
+        self::assertFalse(DomainValidator::isValidRootDirectory('../public'));
+        self::assertFalse(DomainValidator::isValidRootDirectory('public/../etc'));
+        self::assertFalse(DomainValidator::isValidRootDirectory('-public'));
+    }
+
+    private static function passwordAccepted(string $password, ?string $siteUser = null): bool
+    {
+        try {
+            DomainValidator::assertSiteUserPassword($password, $siteUser);
+        } catch (InvalidArgumentException) {
+            return false;
+        }
+
+        return true;
+    }
 }

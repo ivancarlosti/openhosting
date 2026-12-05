@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace OpenHosting\Nginx;
 
 use OpenHosting\Support\DomainValidator;
-use RuntimeException;
+use OpenHosting\Support\Template;
 
 /**
  * Renders CloudPanel-compatible vhost templates.
@@ -29,36 +29,7 @@ final class VhostRenderer
      */
     public function render(string $template, array $variables): string
     {
-        $contents = $this->load($template);
-
-        $rendered = preg_replace_callback(
-            '/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/',
-            function (array $match) use ($variables): string {
-                $key = $match[1];
-
-                if (!array_key_exists($key, $variables)) {
-                    throw new RuntimeException(sprintf('Missing template variable "%s".', $key));
-                }
-
-                $value = $variables[$key];
-
-                return match (true) {
-                    is_bool($value) => $value ? 'true' : 'false',
-                    default => (string) $value,
-                };
-            },
-            $contents,
-        );
-
-        if ($rendered === null) {
-            throw new RuntimeException(sprintf('Unable to render template "%s".', $template));
-        }
-
-        if (preg_match('/\{\{\s*[a-zA-Z0-9_]+\s*\}\}/', $rendered) === 1) {
-            throw new RuntimeException(sprintf('Template "%s" still contains unresolved placeholders.', $template));
-        }
-
-        return $rendered;
+        return Template::render(Template::load($this->templateDirectory . '/' . $template), $variables, $template);
     }
 
     /**
@@ -162,20 +133,4 @@ final class VhostRenderer
         ]);
     }
 
-    private function load(string $template): string
-    {
-        $path = $this->templateDirectory . '/' . $template;
-
-        if (!is_file($path)) {
-            throw new RuntimeException(sprintf('Vhost template "%s" was not found.', $template));
-        }
-
-        $contents = file_get_contents($path);
-
-        if ($contents === false) {
-            throw new RuntimeException(sprintf('Unable to read vhost template "%s".', $template));
-        }
-
-        return $contents;
-    }
 }

@@ -27,9 +27,43 @@ and every user-supplied value passes through `DomainValidator`:
   (`root`, `www-data`, `openhosting`, …) rejected
 - database names: `^[A-Za-z0-9_]{1,64}$`
 - PHP versions: exactly `8.2`, `8.3`, `8.4`, `8.5`, `8.6`
+- root directories: exactly one path segment, so the document root cannot be
+  pointed at `/etc`
+- site-user passwords: at least 12 characters, letters mixed with digits or
+  symbols, no control characters and no colon (it would corrupt the
+  `chpasswd` record), and never containing the account name
+
+A site-user password is handed to `chpasswd` on **stdin**: it never appears in
+`argv` (readable through `/proc/<pid>/cmdline`), in the environment or in a log
+line. `--site-user-password` exists for scripted installs but warns, because a
+password in `argv` is visible to every local user while the command runs.
 
 Tests in `tests/Unit/DomainValidatorTest.php` cover injection attempts
 (`example.com;rm -rf /`, backticks in database names, absolute paths).
+
+## Per-site Linux users
+
+Every site gets its own account, the CloudPanel model: the pool of the site runs
+as that account, its home is `0700`, and `open_basedir` keeps PHP inside
+`/home/<site-user>`. One compromise therefore reaches one site instead of the
+whole server, and `open_basedir` alone would not do it: a shared pool user still
+writes files as whoever the pool says.
+
+Accounts are created, never "fixed". Before a site is attached to an existing
+account, `LinuxUser::assertUsable()` requires uid ≥ 1000, a primary group with
+the account's own name and a home exactly `/home/<site-user>`. `root`, `www-data`
+or a service account is refused with an error instead of being adopted - a panel
+that adopts an account is a panel that escalates privileges.
+
+Reuse is allowed, because CloudPanel allows it too, but it weakens the boundary:
+two sites on one uid can read each other's files. `site:add:php` says so when it
+reuses an account, and each site still gets its own pool, port and document root
+(the pool file is named after the domain, not after the account).
+
+Without `--site-user-password` or `--ssh-key` the account is created **locked**
+(`usermod --lock`), which is the default: a site that needs no shell access has
+no password to guess. `--ssh-key` accepts a key or a file with keys and appends
+only to `~/.ssh/authorized_keys` (0600, owned by the site user).
 
 ## Authentication
 

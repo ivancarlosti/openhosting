@@ -24,6 +24,62 @@ Options: `--env-file=PATH`, `--migrations=DIR`.
 The runner records a SHA-256 checksum per migration and refuses to re-run a
 migration whose file changed; create a new migration instead.
 
+### `site:add:php`
+
+Creates one site: a Linux user, its home, a PHP-FPM pool that runs as that user,
+and an nginx vhost that proxies to the pool. CloudPanel-compatible: the account
+is derived from the domain unless `--site-user` names one.
+
+```bash
+# CloudPanel default: a new Linux user per site, no password (locked account)
+sudo ohctl site:add:php --domain=example.com
+
+# SFTP/SSH access: password on stdin (never in argv), plus an SSH key
+printf '%s\n' "$SITE_PASSWORD" | sudo ohctl site:add:php --domain=example.com --site-user-password-stdin --ssh-key=/root/example.pub
+
+# A second site for the same account, with an explicit PHP version and port
+sudo ohctl site:add:php --domain=shop.example.com --site-user=example-com --php=8.5 --php-fpm-port=9101
+```
+
+Options: `--domain=` (required), `--site-user=`, `--site-user-password=`,
+`--site-user-password-stdin`, `--ssh-key=` (repeatable, a key or a file with
+keys), `--php=` (default `8.6`), `--root-directory=` (default `public`),
+`--php-fpm-port=` (default: the first free port in 9100–9199), `--no-http3`,
+`--env-file=PATH`.
+
+What happens, in order:
+
+1. the domain, the site user, the PHP version, the root directory and the port
+   are validated (`--site-user` defaults to `DomainValidator::siteUserFromDomain()`);
+2. `php<version>-fpm` and nginx must be installed, otherwise nothing is touched;
+3. `useradd --create-home` creates `/home/<site-user>` (0700). An existing
+   account is reused only when it is a real site account: uid ≥ 1000, its own
+   primary group, home exactly `/home/<site-user>`. A password, if given, goes to
+   `chpasswd` on **stdin**; without one the account is locked and `--ssh-key`
+   is the way in;
+4. `/home/<site-user>/{htdocs/<domain>/<root-directory>,logs,tmp,backups}` is
+   created and `chown -R`ed to the site user;
+5. `resources/fpm/pool.tpl` is rendered to
+   `/etc/php/<version>/fpm/pool.d/<domain>.conf` with `user = <site-user>`,
+   `listen = 127.0.0.1:<port>` and `open_basedir` bounded to the home; a rejected
+   pool is deleted and `php-fpm -t` re-run before the error is reported;
+6. a 1-day self-signed placeholder certificate is written when the domain has
+   none, the vhost is rendered from `resources/vhosts/php/generic.tpl` and
+   symlinked into the directory nginx actually includes, `nginx -t` gates the
+   reload and `nginx -T` confirms the hostname is served;
+7. `sites` (domain, site_user, php_version, root_directory, php_fpm_port,
+   http3_enabled) and an `events` row are written; if the panel database is
+   unreachable the site still works and the command warns.
+
+The default is a fresh UID per site; `--site-user` reuses an existing site
+account instead. Provisioning is idempotent: re-running with the same domain
+rewrites the pool and the vhost, keeps the account and the files, and upserts
+the `sites` row.
+
+On any failure the pool is removed, the previous vhost and symlink are restored
+and nginx is reloaded with the configuration it had before. A freshly created
+account is left in place, so re-running continues instead of deleting a home.
+
 ### `site:render`
 
 Renders a vhost from `resources/vhosts` without touching nginx — useful for
@@ -106,7 +162,6 @@ hand is harmless.
 Site lifecycle:
 
 ```bash
-sudo ohctl site:add:php          --domain= --siteUser= --phpVersion= --rootDirectory=
 sudo ohctl site:add:wordpress    --domain= --siteUser= --phpVersion= --dbName= --dbUser= --dbPassword=
 sudo ohctl site:add:static       --domain= --siteUser=
 sudo ohctl site:add:nodejs       --domain= --siteUser= --appPort=
