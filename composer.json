@@ -10,7 +10,7 @@
     "ext-pdo": "*",
     "ext-pdo_mysql": "*",
     "symfony/console": "^7.3",
-    "symfony/filesystem": "^7.3",
+    "symfony/filesystem": "^8.2",
     "symfony/process": "^7.3",
     "twig/twig": "^3.14"
   },
