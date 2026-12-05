@@ -258,3 +258,92 @@ teardown() {
   grep -q 'assert_panel_db_connectivity' <<<"$(declare -f verify_installation)"
   grep -q 'assert_panel_db_connectivity' <<<"$(declare -f run_migrations)"
 }
+
+@test "fail2ban jail pins the journald backend and enables sshd" {
+  write_file() { cat; }
+  sshd_port() { printf '22\n'; }
+  output="$(write_fail2ban_jail)"
+  [[ "$output" == *"[DEFAULT]"* ]]
+  [[ "$output" == *"backend = systemd"* ]]
+  [[ "$output" == *"bantime = 1h"* ]]
+  [[ "$output" == *"findtime = 10m"* ]]
+  [[ "$output" == *"maxretry = 5"* ]]
+  [[ "$output" == *"bantime.increment = true"* ]]
+  [[ "$output" == *"ignoreip = 127.0.0.1/8 ::1"* ]]
+  [[ "$output" == *"[sshd]"* ]]
+  [[ "$output" == *"enabled = true"* ]]
+  [[ "$output" == *"port = 22"* ]]
+}
+
+@test "fail2ban jail leaves journalmatch alone and interpolates nothing" {
+  write_file() { cat; }
+  sshd_port() { printf '22\n'; }
+  output="$(write_fail2ban_jail)"
+  # The filter default is an OR of _SYSTEMD_UNIT=sshd.service and _COMM=sshd;
+  # overriding it would break hosts where the unit is ssh.service.
+  ! grep -qE '^[[:space:]]*journalmatch[[:space:]]*=' <<<"$output"
+  [[ "$output" != *"%("* ]]
+}
+
+@test "fail2ban jail follows the configured SSH port" {
+  write_file() { cat; }
+  sshd_port() { printf '2222\n'; }
+  run write_fail2ban_jail
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"port = 2222"* ]]
+}
+
+@test "sshd_port falls back to 22 when sshd -T is unavailable" {
+  sshd() { return 1; }
+  run sshd_port
+  [ "$status" -eq 0 ]
+  [ "$output" = "22" ]
+}
+
+@test "configure_fail2ban validates the jail, restarts the service and checks it" {
+  grep -q 'write_fail2ban_jail' <<<"$(declare -f configure_fail2ban)"
+  grep -q 'fail2ban-client -t' <<<"$(declare -f configure_fail2ban)"
+  grep -q 'systemctl is-active --quiet fail2ban' <<<"$(declare -f configure_fail2ban)"
+  grep -q 'fail2ban-client status sshd' <<<"$(declare -f configure_fail2ban)"
+  grep -q 'mark_done fail2ban' <<<"$(declare -f configure_fail2ban)"
+}
+
+@test "install and update both configure fail2ban" {
+  grep -q 'configure_fail2ban' <<<"$(declare -f run_install)"
+  grep -q 'configure_fail2ban' <<<"$(declare -f run_update)"
+}
+
+@test "install_base_packages installs python3-systemd for the journald backend" {
+  export OH_DRY_RUN=1
+  oh_run() { printf '%s\n' "$*"; }
+  run install_base_packages
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"python3-systemd"* ]]
+  [[ "$output" == *"systemctl enable --now chrony"* ]]
+}
+
+@test "assert_time_sync only warns when chronyc is missing" {
+  command() { return 1; }
+  warn() { printf 'WARN: %s\n' "$*"; }
+  run assert_time_sync
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"chronyc is missing"* ]]
+}
+
+@test "assert_time_sync reports a healthy clock" {
+  command() { return 0; }
+  chronyc() { printf '%s\n' 'Reference ID    : A9FEA97B (ntp.example.net)' 'Leap status     : Normal'; }
+  ok() { printf 'OK: %s\n' "$*"; }
+  run assert_time_sync
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"System clock is synchronised"* ]]
+}
+
+@test "assert_time_sync warns instead of failing on an unsynchronised clock" {
+  command() { return 0; }
+  chronyc() { printf '%s\n' 'Leap status     : Not synchronised'; }
+  warn() { printf 'WARN: %s\n' "$*"; }
+  run assert_time_sync
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Not synchronised"* ]]
+}

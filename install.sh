@@ -483,10 +483,14 @@ bootstrap_dependencies() {
 # ---------------------------------------------------------------------------
 
 install_base_packages() {
+  # python3-systemd is what lets fail2ban read the journal: the package only
+  # Recommends python3-pyinotify, which --no-install-recommends drops, and
+  # without either backend fail2ban silently falls back to polling log files
+  # that this installation never writes (no rsyslog).
   local -a packages=(
-    curl wget sudo cron nano fail2ban putty-tools gnupg ca-certificates
-    lsb-release unzip chrony locales-all ufw rclone git acl rsync openssl
-    iproute2 logrotate certbot
+    curl wget sudo cron nano fail2ban python3-systemd putty-tools gnupg
+    ca-certificates lsb-release unzip chrony locales-all ufw rclone git acl
+    rsync openssl iproute2 logrotate certbot
   )
   info "Installing base packages"
   apt_install "${packages[@]}"
@@ -494,6 +498,8 @@ install_base_packages() {
     sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true
     locale-gen >/dev/null 2>&1 || true
   fi
+  # The panel, TLS validation and the cron schedule all assume a correct clock.
+  oh_run systemctl enable --now chrony
 }
 
 php_extension_candidates() {
@@ -1206,6 +1212,12 @@ configure_sudoers() {
   ok "sudoers allowlist validated"
 }
 
+sshd_port() {
+  local port
+  port="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
+  printf '%s\n' "${port:-22}"
+}
+
 configure_firewall() {
   local ssh_port
   step "Configuring the firewall (UFW)"
@@ -1213,8 +1225,7 @@ configure_firewall() {
     log "DRY-RUN: allow ssh, 80/tcp, 443/tcp, 443/udp and ${OH_PANEL_PORT}/tcp, then enable UFW"
     return 0
   fi
-  ssh_port="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
-  ssh_port="${ssh_port:-22}"
+  ssh_port="$(sshd_port)"
   ufw allow "${ssh_port}/tcp" >/dev/null
   ufw allow 80/tcp >/dev/null
   ufw allow 443/tcp >/dev/null
@@ -1222,6 +1233,52 @@ configure_firewall() {
   ufw allow "${OH_PANEL_PORT}/tcp" >/dev/null
   ufw --force enable >/dev/null
   ok "UFW enabled (ssh/${ssh_port}, 80, 443, 443/udp, ${OH_PANEL_PORT})"
+}
+
+write_fail2ban_jail() {
+  local ssh_port
+  ssh_port="$(sshd_port)"
+  printf '%s\n' \
+    '# Managed by OpenHosting: protects the host from SSH brute force.' \
+    '# The journald backend is set explicitly on purpose. fail2ban only' \
+    '# Recommends python3-pyinotify (dropped by --no-install-recommends), so' \
+    '# "backend = auto" falls back to polling /var/log/auth.log, which this' \
+    '# installation never writes (no rsyslog) - the jail would be skipped' \
+    '# while the host still looks protected.' \
+    '[DEFAULT]' \
+    'backend = systemd' \
+    'bantime = 1h' \
+    'findtime = 10m' \
+    'maxretry = 5' \
+    'bantime.increment = true' \
+    'ignoreip = 127.0.0.1/8 ::1' \
+    '' \
+    '# journalmatch stays at the filter default: its "+" is an OR, so' \
+    '# _COMM=sshd also matches hosts where the unit is called ssh.service.' \
+    '[sshd]' \
+    'enabled = true' \
+    "port = ${ssh_port}" \
+    | write_file /etc/fail2ban/jail.local 0644
+}
+
+configure_fail2ban() {
+  step "Configuring fail2ban (sshd jail on the journald backend)"
+  if is_dry_run; then
+    log "DRY-RUN: write /etc/fail2ban/jail.local, run fail2ban-client -t, restart fail2ban and check fail2ban-client status sshd"
+    return 0
+  fi
+  write_fail2ban_jail
+  fail2ban-client -t >/dev/null \
+    || die "The generated /etc/fail2ban/jail.local is not a valid fail2ban configuration."
+  oh_run systemctl enable fail2ban
+  oh_run systemctl restart fail2ban
+  systemctl is-active --quiet fail2ban || die "fail2ban is not running; see journalctl -u fail2ban"
+  if fail2ban-client status sshd >/dev/null 2>&1; then
+    ok "fail2ban protects sshd (journald backend, maxretry 5, bantime 1h, incremental)"
+  else
+    warn "The fail2ban sshd jail is not active; check 'fail2ban-client status' and journalctl -u fail2ban."
+  fi
+  mark_done fail2ban
 }
 
 configure_cron() {
@@ -1244,11 +1301,27 @@ configure_cron() {
 # Verification and reporting
 # ---------------------------------------------------------------------------
 
+assert_time_sync() {
+  local leap
+  if ! command -v chronyc >/dev/null 2>&1; then
+    warn "chronyc is missing; clock synchronisation could not be verified."
+    return 0
+  fi
+  leap="$(chronyc tracking 2>/dev/null \
+    | sed -n 's/^Leap status[[:space:]]*:[[:space:]]*//p' \
+    | head -n 1 || true)"
+  if [[ "$leap" == "Normal" ]]; then
+    ok "System clock is synchronised (chrony)"
+  else
+    warn "chrony reports leap status '${leap:-unknown}'; the panel, TLS and cron need a correct clock. Check 'chronyc tracking'."
+  fi
+}
+
 verify_installation() {
   local code
   step "Verifying the installation"
   if is_dry_run; then
-    log "DRY-RUN: nginx -t, MariaDB connectivity, panel HTTPS response"
+    log "DRY-RUN: nginx -t, MariaDB connectivity, panel HTTPS response, chronyc tracking"
     return 0
   fi
   nginx -t
@@ -1268,6 +1341,7 @@ verify_installation() {
   else
     warn "nginx does not support HTTP/3; run 'ohctl site:set:http3' after switching to nginx.org"
   fi
+  assert_time_sync
   mark_done verified
 }
 
@@ -1341,6 +1415,7 @@ run_install() {
   configure_nginx
   configure_sudoers
   configure_firewall
+  configure_fail2ban
   configure_cron
   verify_installation
 }
@@ -1368,6 +1443,7 @@ run_update() {
   configure_nginx
   configure_sudoers
   configure_firewall
+  configure_fail2ban
   configure_cron
   oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
   verify_installation

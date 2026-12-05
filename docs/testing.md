@@ -42,6 +42,16 @@ Ports: MariaDB `13306`, Valkey `16379`.
 - rendered panel vhosts contain neither `quic` nor `reuseport`
 - the dashboard-domain paths (`/etc/openhosting/ssl/sites`,
   `/var/lib/openhosting/acme`) and the `certbot` base package are present
+- the rendered fail2ban jail contains `[sshd]`, `enabled = true`, the journald
+  backend and the thresholds, contains **no** `journalmatch` directive (the
+  filter default is an OR and must not be narrowed) and no unsubstituted
+  `%(…)s`; `port` follows `sshd -T` and `sshd_port` falls back to `22`
+- `configure_fail2ban` validates with `fail2ban-client -t`, restarts the service,
+  checks `fail2ban-client status sshd` and is wired into both `run_install` and
+  `run_update`
+- `python3-systemd` is part of the base packages and chrony is enabled
+- `assert_time_sync` warns (without failing) on a missing `chronyc` and on a
+  clock that is not synchronised
 - `--panel-port`, `--dry-run`, `--no-swap` and friends are parsed correctly
 
 ## Dashboard domain tests
@@ -84,3 +94,28 @@ sudo ohctl site:render --domain=example.com --site-user=example-com \
 nginx -t
 curl -kI https://127.0.0.1:8443/
 ```
+
+### Fail2ban and the clock
+
+```bash
+sudo fail2ban-client -t                     # expect: configuration test is successful
+sudo cat /etc/fail2ban/jail.local           # backend = systemd, [sshd] enabled
+sudo fail2ban-client status sshd            # jail active, backend/journald
+sudo python3 -c 'import systemd.journal'    # journald backend available
+sudo chronyc tracking | grep 'Leap status'  # expect: Normal
+```
+
+Prove the jail actually bans, from a **second** host (never ban yourself):
+
+```bash
+for i in $(seq 1 6); do ssh -o PreferredAuthentications=password \
+  -o PubkeyAuthentication=no baduser@<server> ; done
+sudo fail2ban-client get sshd banned        # the attacker IP appears
+sudo fail2ban-client set sshd unbanip <ip>  # clean up
+```
+
+On Debian 13 and Ubuntu 26.04 (OpenSSH 9.8 and newer) pre-authentication
+failures are logged by `sshd-session` rather than `sshd`. Verify that the jail
+still counts them with `sudo fail2ban-client status sshd` (`Currently failed` /
+`Total failed` increase). If they stay at zero, the `sshd` filter needs
+`_COMM=sshd-session` added to its `journalmatch`.

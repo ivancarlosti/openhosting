@@ -75,7 +75,43 @@ persist changes by editing its own configuration.
 ## Host hardening
 
 - UFW enabled with SSH, 80/tcp, 443/tcp, 443/udp and the panel port only.
-- fail2ban enabled with an sshd jail.
+- fail2ban runs an `sshd` jail on the **journald** backend. The installer
+  writes the jail itself, to `/etc/fail2ban/jail.local` (0644, marked as managed
+  by OpenHosting, rewritten on every install and `--update`):
+
+  ```ini
+  [DEFAULT]
+  backend = systemd
+  bantime = 1h
+  findtime = 10m
+  maxretry = 5
+  bantime.increment = true
+  ignoreip = 127.0.0.1/8 ::1
+
+  [sshd]
+  enabled = true
+  port = 22
+  ```
+
+  `port` is the value reported by `sshd -T`, so a non-default SSH port is
+  covered. `backend = systemd` is explicit because `backend = auto` is only safe
+  where a file-based log exists: fail2ban merely *Recommends*
+  `python3-pyinotify`, the installer uses `--no-install-recommends`, and this
+  installation writes no `/var/log/auth.log` (there is no rsyslog). Without the
+  journald backend the jail loads and then finds nothing to read, so the host
+  looks protected while it is not — which is why the installer also installs
+  `python3-systemd`. `journalmatch` is deliberately left at the filter default
+  (`_SYSTEMD_UNIT=sshd.service + _COMM=sshd`): `+` is a logical OR, so
+  `_COMM=sshd` still matches distributions that name the unit `ssh.service`. The
+  ban action is left at the distribution default (`nftables` on Ubuntu,
+  `iptables-multiport` on Debian), so fail2ban inserts its own table and never
+  depends on UFW being queried.
+- The installer validates the jail with `fail2ban-client -t`, enables and
+  restarts the service, fails the run when the daemon is not active, and warns
+  when `fail2ban-client status sshd` does not report the jail.
+- chrony is enabled with `systemctl enable --now` and the clock is checked
+  (`chronyc tracking`, `Leap status: Normal`) at the end of the install; a wrong
+  clock would break TLS validation, ACME and the cron schedule.
 - MariaDB bound to `127.0.0.1`, anonymous users removed, `local_infile=0`.
 - MariaDB runs with `skip-name-resolve`, so a TCP connection from the loopback
   address is matched as host `127.0.0.1` and is never resolved to `localhost`.

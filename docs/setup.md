@@ -49,15 +49,17 @@ fallback engine.
 2. Repositories: Sury PHP (`php8.2` … `php8.6`), MariaDB 12.3, and nginx.org
    mainline when the distribution nginx lacks HTTP/3.
 3. Packages: base tooling, MariaDB 12.3, Valkey, nginx, PHP 8.2–8.6 (CLI, FPM,
-   common extensions), Node.js via nvm, Python 3, rclone, UFW, fail2ban.
+   common extensions), Node.js via nvm, Python 3, rclone, UFW, fail2ban with
+   `python3-systemd` (journald backend), chrony.
 4. Panel user `openhosting`, release directory `/opt/openhosting`, secrets in
    `/etc/openhosting/secrets` (0600), self-signed certificate in
    `/etc/openhosting/ssl`.
 5. Panel PHP-FPM pool on `/run/php/openhosting.sock`, nginx vhost on the panel
    port, HTTP/3 catch-all server, sudoers allowlist, UFW rules (including
-   `443/udp`), cron jobs.
-6. Migrations, `nginx -t`, MariaDB connectivity check and an HTTPS probe of the
-   panel, then the URL and next steps.
+   `443/udp`), the fail2ban `sshd` jail in `/etc/fail2ban/jail.local`, cron jobs.
+6. Migrations, `nginx -t`, MariaDB connectivity check, `fail2ban-client -t`,
+   an HTTPS probe of the panel and a chrony clock check, then the URL and next
+   steps.
 
 Logs: `/var/log/openhosting/install.log`.
 
@@ -128,3 +130,19 @@ This is safe to run repeatedly. It adds a new release under
 | HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |
 | Installer aborts on port 443 | `ss -ltnp 'sport = :443'` |
 | MariaDB will not start | `journalctl -u mariadb -n 100`; the installer refuses MySQL on purpose |
+| `fail2ban-client status sshd` reports no jail | `systemctl status fail2ban`, then `journalctl -u fail2ban -n 100`; confirm `dpkg -l python3-systemd` is installed |
+| `chronyc tracking` says `Leap status: Not synchronised` | Wait for the first poll, then `systemctl status chrony`; check that UDP 123 outbound is allowed |
+
+## Harmless installer output
+
+These lines look alarming and are not errors. No action is required.
+
+| Output | Why it appears |
+| --- | --- |
+| `Creating config file /etc/chrony/chrony.keys with new version` | The chrony package's own maintainer script generates a fresh NTP key file on first install. Expected on every fresh host. |
+| `dpkg-statoverride: warning: --update given but /var/log/chrony does not exist` | chrony's maintainer script calls `dpkg-statoverride --update` for a directory that only exists when chrony is configured to write its own statistics files. OpenHosting leaves the default (log to the journal), so the directory is never created and the call is a no-op. |
+| `SyntaxWarning: invalid escape sequence '\w'` / `'\d'` blocks attributed to `/usr/lib/python3/dist-packages/fail2ban/tests/...` | From Python 3.12 on, the interpreter warns when it byte-compiles upstream fail2ban's *shipped test suite*. Those modules are never imported by the daemon and cannot be influenced by `install.sh`; the message is cosmetic and upstream's to fix. |
+
+Genuine failures are reported as `[fail]` lines and the installer exits non-zero;
+`[warn]` lines do not abort the run (for example a not-yet-synchronised clock).
+
