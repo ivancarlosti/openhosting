@@ -1,0 +1,1323 @@
+#!/usr/bin/env bash
+#
+# OpenHosting installer
+#
+# nginx and nvm configuration snippets below intentionally contain
+# unexpanded $variables (they are written to files, not evaluated by bash).
+# shellcheck disable=SC2016
+#
+#   sudo DB_ENGINE=MARIADB_12.3 bash install.sh
+#   sudo bash install.sh --update
+#   sudo bash install.sh --dry-run --verbose
+#
+# Environment:
+#   DB_ENGINE=MARIADB_12.3        database engine (MariaDB 12.x only)
+#   OPENHOSTING_VERSION=main      release tag or branch to deploy
+#   OPENHOSTING_SRC=/path         deploy from a local checkout (development)
+#   OPENHOSTING_SHA256=<hash>     expected tarball checksum
+#   OH_PANEL_PORT=8443            panel HTTPS port
+#
+# The script doubles as a library for the bats test suite:
+#   OPENHOSTING_LIB_ONLY=1 source install.sh
+
+if [[ "${OPENHOSTING_LIB_ONLY:-0}" != "1" ]]; then
+  set -Eeuo pipefail
+fi
+
+OH_NAME="OpenHosting"
+OH_SLUG="openhosting"
+OH_USER="openhosting"
+OH_HOME="/home/${OH_USER}"
+OH_ETC="/etc/${OH_SLUG}"
+OH_STATE="/var/lib/${OH_SLUG}"
+OH_STATE_STAGES="${OH_STATE}/state"
+OH_LOG_DIR="/var/log/${OH_SLUG}"
+OH_LOG_FILE="${OH_LOG_DIR}/install.log"
+OH_SECRETS="${OH_ETC}/secrets"
+OH_SSL="${OH_ETC}/ssl"
+OH_APP_DIR="/opt/${OH_SLUG}"
+OH_BIN="/usr/local/bin"
+OH_PHP_CLI="${OH_PHP_CLI:-8.5}"
+OH_PHP_VERSIONS="${OH_PHP_VERSIONS:-8.2 8.3 8.4 8.5 8.6}"
+OH_PANEL_PORT="${OH_PANEL_PORT:-8443}"
+OH_NGINX_SOURCE="${OH_NGINX_SOURCE:-auto}"
+OH_VALKEY_SOURCE="${OH_VALKEY_SOURCE:-auto}"
+OH_SWAP="${OH_SWAP:-1}"
+OH_DRY_RUN="${OH_DRY_RUN:-0}"
+OH_VERBOSE="${OH_VERBOSE:-0}"
+OH_UPDATE="${OH_UPDATE:-0}"
+DB_ENGINE="${DB_ENGINE:-MARIADB_12.3}"
+OPENHOSTING_VERSION="${OPENHOSTING_VERSION:-main}"
+OPENHOSTING_REPO="${OPENHOSTING_REPO:-ivancarlosti/openhosting}"
+
+
+c_reset=$'\033[0m'; c_red=$'\033[31m'; c_green=$'\033[32m'
+c_yellow=$'\033[33m'; c_blue=$'\033[34m'; c_bold=$'\033[1m'
+
+log() {
+  local line
+  line="$(date '+%Y-%m-%d %H:%M:%S') $*"
+  if [[ -n "${OH_LOG_FILE:-}" && -d "${OH_LOG_DIR:-/nonexistent}" ]]; then
+    printf '%s\n' "$line" >>"$OH_LOG_FILE" 2>/dev/null || true
+  fi
+  printf '%s\n' "$line" >&2
+}
+
+info()  { printf '%s[info]%s  %s\n' "$c_blue"   "$c_reset" "$*" >&2; log "INFO  $*"; }
+ok()    { printf '%s[ ok ]%s  %s\n' "$c_green"  "$c_reset" "$*" >&2; log "OK    $*"; }
+warn()  { printf '%s[warn]%s  %s\n' "$c_yellow" "$c_reset" "$*" >&2; log "WARN  $*"; }
+error() { printf '%s[fail]%s  %s\n' "$c_red"    "$c_reset" "$*" >&2; log "ERROR $*"; }
+die()   { error "$*"; exit 1; }
+
+step() {
+  printf '\n%s==> %s%s\n' "$c_bold" "$*" "$c_reset" >&2
+  log "STEP  $*"
+}
+
+is_dry_run() { [[ "$OH_DRY_RUN" == "1" ]]; }
+
+oh_run() {
+  if is_dry_run; then
+    log "DRY-RUN: $*"
+    return 0
+  fi
+  if [[ "$OH_VERBOSE" == "1" ]]; then
+    log "EXEC: $*"
+  fi
+  "$@"
+}
+
+
+usage() {
+  cat <<'EOF'
+OpenHosting installer
+
+Usage: sudo bash install.sh [options]
+
+Options:
+  --update             upgrade an existing installation (keeps sites and data)
+  --dry-run            print every system change without applying it
+  --verbose            trace commands
+  --no-swap            do not create a swap file
+  --panel-port=PORT    panel HTTPS port (default 8443)
+  --nginx=auto|distro|nginx.org
+                       which nginx build to use (auto detects HTTP/3 support)
+  --valkey=auto|distro|source
+                       install Valkey from the distribution or build it
+  -h, --help           show this help
+
+Environment:
+  DB_ENGINE            MARIADB_12.3 (default). MySQL is not supported.
+  OPENHOSTING_VERSION  release tag or branch to deploy (default main)
+  OPENHOSTING_SRC      deploy from a local checkout instead of a tarball
+EOF
+}
+
+parse_args() {
+  while (($# > 0)); do
+    case "$1" in
+      --update)      OH_UPDATE=1 ;;
+      --dry-run)     OH_DRY_RUN=1 ;;
+      --verbose)     OH_VERBOSE=1 ;;
+      --no-swap)     OH_SWAP=0 ;;
+      --panel-port=*) OH_PANEL_PORT="${1#*=}" ;;
+      --nginx=*)     OH_NGINX_SOURCE="${1#*=}" ;;
+      --valkey=*)    OH_VALKEY_SOURCE="${1#*=}" ;;
+      -h|--help)     usage; exit 0 ;;
+      *)             die "Unknown option: $1 (see --help)" ;;
+    esac
+    shift
+  done
+}
+
+mark_done() {
+  local stage="$1"
+  if is_dry_run; then
+    return 0
+  fi
+  install -d -m 0755 "$OH_STATE_STAGES"
+  date '+%Y-%m-%dT%H:%M:%S%z' >"${OH_STATE_STAGES}/${stage}"
+}
+
+is_done() {
+  [[ -f "${OH_STATE_STAGES}/${1}" ]]
+}
+
+# ---------------------------------------------------------------------------
+# Platform detection and preflight checks
+# ---------------------------------------------------------------------------
+
+detect_os() {
+  [[ -r /etc/os-release ]] || die "Cannot read /etc/os-release: unsupported operating system."
+  local id version codename
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  id="${ID:-}"
+  version="${VERSION_ID:-}"
+  codename="${VERSION_CODENAME:-${UBUNTU_CODENAME:-}}"
+  OH_OS_ID="$id"
+  OH_OS_VERSION="$version"
+  OH_OS_CODENAME="$codename"
+  OH_ARCH="$(dpkg --print-architecture 2>/dev/null || uname -m)"
+
+  case "${id}:${codename}" in
+    debian:trixie|debian:bookworm|ubuntu:jammy|ubuntu:noble|ubuntu:resolute) ;;
+    *) die "Unsupported operating system: ${id} ${version} (${codename}). Supported: Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 22.04 (jammy), 24.04 (noble), 26.04 (resolute)." ;;
+  esac
+
+  case "$OH_ARCH" in
+    amd64|arm64) ;;
+    *) die "Unsupported architecture: ${OH_ARCH}. Supported: amd64, arm64." ;;
+  esac
+
+  ok "Detected ${OH_NAME} target: ${id} ${version} (${codename}) ${OH_ARCH}"
+}
+
+container_virt() {
+  local virt=""
+  if command -v systemd-detect-virt >/dev/null 2>&1; then
+    virt="$(systemd-detect-virt --container 2>/dev/null || true)"
+  fi
+  if [[ -z "$virt" ]]; then
+    if [[ -f /.dockerenv ]]; then
+      virt="docker"
+    elif [[ -f /run/.containerenv ]]; then
+      virt="podman"
+    elif grep -qaE '(^|/)(lxc|docker|openvz)' /proc/1/cgroup 2>/dev/null; then
+      virt="container"
+    fi
+  fi
+  printf '%s' "$virt"
+}
+
+assert_supported_platform() {
+  local virt
+  virt="$(container_virt)"
+  case "$virt" in
+    ''|none|kvm|qemu|vmware|microsoft|xen|bochs|hyperv|oracle|parallels|virtualbox) ;;
+    lxc|lxc-libvirt|openvz|systemd-nspawn|docker|podman|containerd|rkt|container)
+      die "${OH_NAME} must run on a virtual machine or bare metal, not inside ${virt}. OpenHosting manages system services, firewall rules and per-site Linux users." ;;
+    *)
+      warn "Unrecognised virtualisation '${virt}'; continuing, but container environments are not supported." ;;
+  esac
+}
+
+port_in_use() {
+  local port="$1"
+  command -v ss >/dev/null 2>&1 || return 1
+  [[ -n "$(ss -Hltnu "sport = :${port}" 2>/dev/null || true)" ]]
+}
+
+assert_ports_free() {
+  local port
+  for port in 80 443 3306 "$OH_PANEL_PORT"; do
+    if port_in_use "$port"; then
+      if [[ "$OH_UPDATE" == "1" ]] && is_done services; then
+        warn "Port ${port} is in use but belongs to an existing ${OH_NAME} installation (update mode)."
+        continue
+      fi
+      die "Port ${port} is already in use. Identify the process with: ss -ltnp 'sport = :${port}'"
+    fi
+  done
+  ok "Required ports are free: 80, 443, 3306, ${OH_PANEL_PORT}"
+}
+
+assert_hostname_resolves() {
+  local fqdn
+  fqdn="$(hostname -f 2>/dev/null || hostname)"
+  if ! getent hosts "$fqdn" >/dev/null 2>&1; then
+    warn "Hostname '${fqdn}' does not resolve. Add it to /etc/hosts, otherwise Let's Encrypt certificate issuance will fail."
+  fi
+}
+
+available_kb() {
+  df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}'
+}
+
+assert_disk_space() {
+  local needed_kb=$((10 * 1024 * 1024)) avail
+  avail="$(available_kb /)"
+  [[ -n "$avail" ]] || die "Unable to determine free space on /."
+  if (( avail < needed_kb )); then
+    die "At least 10 GB of free space is required on /, found $((avail / 1024)) MB."
+  fi
+  ok "Free space on /: $((avail / 1024)) MB"
+}
+
+assert_panel_port() {
+  [[ "$OH_PANEL_PORT" =~ ^[0-9]+$ ]] || die "--panel-port must be numeric."
+  if (( OH_PANEL_PORT < 1024 || OH_PANEL_PORT > 65535 )); then
+    die "--panel-port must be between 1024 and 65535."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Component capability checks
+# ---------------------------------------------------------------------------
+
+nginx_installed() {
+  command -v nginx >/dev/null 2>&1
+}
+
+nginx_has_http3() {
+  nginx_installed || return 1
+  local build
+  build="$(nginx -V 2>&1 || true)"
+  grep -q -- '--with-http_v3_module' <<<"$build"
+}
+
+nginx_version() {
+  nginx_installed || return 1
+  nginx -v 2>&1 | sed -e 's/^nginx version: nginx\///'
+}
+
+resolve_nginx_source() {
+  case "$OH_NGINX_SOURCE" in
+    distro)
+      printf 'distro'
+      ;;
+    nginx.org|nginxorg)
+      printf 'nginx.org'
+      ;;
+    auto)
+      if nginx_has_http3; then
+        printf 'distro'
+      else
+        printf 'nginx.org'
+      fi
+      ;;
+    *)
+      die "Invalid --nginx value '${OH_NGINX_SOURCE}'. Use auto, distro or nginx.org."
+      ;;
+  esac
+}
+
+validate_db_engine() {
+  local engine="${1:-$DB_ENGINE}"
+  case "$engine" in
+    MARIADB_12.*)
+      [[ "$engine" =~ ^MARIADB_12\.[0-9]+$ ]] || die "Invalid DB_ENGINE '${engine}'. Expected MARIADB_12.3."
+      printf '%s' "$engine"
+      ;;
+    MYSQL*|MARIADB_10.*|MARIADB_11.*)
+      die "DB_ENGINE '${engine}' is not supported. ${OH_NAME} only supports MariaDB 12.x; set DB_ENGINE=MARIADB_12.3."
+      ;;
+    *)
+      die "Unknown DB_ENGINE '${engine}'. ${OH_NAME} only supports MariaDB 12.x; set DB_ENGINE=MARIADB_12.3."
+      ;;
+  esac
+}
+
+mariadb_series() {
+  local engine
+  engine="$(validate_db_engine "${1:-$DB_ENGINE}")"
+  printf '%s' "${engine#MARIADB_}"
+}
+
+valkey_package_available() {
+  apt-cache show valkey-server >/dev/null 2>&1
+}
+
+resolve_valkey_source() {
+  case "$OH_VALKEY_SOURCE" in
+    distro) printf 'distro' ;;
+    source) printf 'source' ;;
+    auto)
+      if valkey_package_available; then printf 'distro'; else printf 'source'; fi
+      ;;
+    *) die "Invalid --valkey value '${OH_VALKEY_SOURCE}'. Use auto, distro or source." ;;
+  esac
+}
+
+php_versions() {
+  local -a versions
+  read -r -a versions <<<"$OH_PHP_VERSIONS"
+  printf '%s\n' "${versions[@]}"
+}
+
+assert_panel_php() {
+  local version
+  for version in $(php_versions); do
+    [[ "$version" == "$OH_PHP_CLI" ]] && return 0
+  done
+  die "Panel PHP ${OH_PHP_CLI} is not part of OH_PHP_VERSIONS='${OH_PHP_VERSIONS}'."
+}
+
+# ---------------------------------------------------------------------------
+# APT helpers
+# ---------------------------------------------------------------------------
+
+apt_refresh() {
+  oh_run env DEBIAN_FRONTEND=noninteractive apt-get update -qq
+}
+
+apt_install() {
+  oh_run env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    -o Dpkg::Options::=--force-confnew \
+    -o Dpkg::Options::=--force-confdef \
+    --no-install-recommends "$@"
+}
+
+apt_remove() {
+  oh_run env DEBIAN_FRONTEND=noninteractive apt-get purge -y \
+    -o Dpkg::Options::=--force-confnew "$@"
+}
+
+package_installed() {
+  local status
+  status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)"
+  grep -q 'install ok installed' <<<"$status"
+}
+
+installed_packages_matching() {
+  dpkg-query -W -f='${Package}\n' "$1" 2>/dev/null || true
+}
+
+install_apt_key() {
+  local url="$1" keyring="$2" tmp
+  if is_dry_run; then
+    log "DRY-RUN: import key ${url} -> ${keyring}"
+    return 0
+  fi
+  tmp="$(mktemp)"
+  curl -fsSL "$url" -o "$tmp"
+  install -d -m 0755 "$(dirname "$keyring")"
+  gpg --dearmor --yes --output "$keyring" "$tmp"
+  chmod 0644 "$keyring"
+  rm -f "$tmp"
+}
+
+write_file() {
+  local path="$1" mode="${2:-0644}"
+  if is_dry_run; then
+    log "DRY-RUN: write ${path} (mode ${mode})"
+    cat >/dev/null
+    return 0
+  fi
+  install -d -m 0755 "$(dirname "$path")"
+  cat >"$path"
+  chmod "$mode" "$path"
+}
+
+# ---------------------------------------------------------------------------
+# Repositories
+# ---------------------------------------------------------------------------
+
+nginx_org_required() {
+  [[ "$(resolve_nginx_source)" == "nginx.org" ]]
+}
+
+configure_sury_repo() {
+  local keyring="/usr/share/keyrings/sury-php.gpg"
+  local list="/etc/apt/sources.list.d/sury-php.list"
+  info "Configuring the Sury PHP repository (PHP ${OH_PHP_VERSIONS// /, })"
+  install_apt_key "https://packages.sury.org/php/apt.gpg" "$keyring"
+  printf 'deb [signed-by=%s] https://packages.sury.org/php/ %s main\n' \
+    "$keyring" "$OH_OS_CODENAME" | write_file "$list" 0644
+}
+
+configure_mariadb_repo() {
+  local series keyring list os
+  series="$(mariadb_series)"
+  keyring="/usr/share/keyrings/mariadb.gpg"
+  list="/etc/apt/sources.list.d/openhosting-mariadb.list"
+  os="$OH_OS_ID"
+  case "$os" in debian|ubuntu) ;; *) die "Unsupported MariaDB repository platform: ${os}" ;; esac
+  info "Configuring the MariaDB ${series} repository (${os}/${OH_OS_CODENAME})"
+  install_apt_key "https://mariadb.org/mariadb_release_signing_key.asc" "$keyring"
+  printf 'deb [signed-by=%s] https://mirror.mariadb.org/repo/%s/%s %s main\n' \
+    "$keyring" "$series" "$os" "$OH_OS_CODENAME" | write_file "$list" 0644
+  printf 'Package: *\nPin: origin mirror.mariadb.org\nPin-Priority: 1000\n' \
+    | write_file "/etc/apt/preferences.d/openhosting-mariadb" 0644
+}
+
+configure_nginx_repo() {
+  local source keyring list
+  source="$(resolve_nginx_source)"
+  if [[ "$source" == "distro" ]]; then
+    ok "Distribution nginx already provides HTTP/3 ($(nginx_version 2>/dev/null || printf 'unknown')); keeping it."
+    return 0
+  fi
+  keyring="/usr/share/keyrings/nginx-org.gpg"
+  list="/etc/apt/sources.list.d/nginx-org.list"
+  info "Distribution nginx lacks --with-http_v3_module on ${OH_OS_ID} ${OH_OS_CODENAME}; switching to nginx.org mainline"
+  install_apt_key "https://nginx.org/keys/nginx_signing.key" "$keyring"
+  printf 'deb [signed-by=%s] https://nginx.org/packages/mainline/%s %s nginx\n' \
+    "$keyring" "$OH_OS_ID" "$OH_OS_CODENAME" | write_file "$list" 0644
+  printf 'Package: nginx*\nPin: origin nginx.org\nPin-Priority: 1000\n' \
+    | write_file "/etc/apt/preferences.d/openhosting-nginx" 0644
+}
+
+configure_repositories() {
+  step "Configuring package repositories"
+  validate_db_engine >/dev/null
+  bootstrap_dependencies
+  configure_sury_repo
+  configure_mariadb_repo
+  configure_nginx_repo
+  apt_refresh
+  mark_done repositories
+}
+
+bootstrap_dependencies() {
+  local tool
+  local -a missing=()
+  for tool in curl gpg; do
+    command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+  done
+  if ((${#missing[@]} > 0)); then
+    info "Installing bootstrap dependencies: ${missing[*]}"
+    apt_refresh
+    apt_install curl gnupg ca-certificates
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Packages and system services
+# ---------------------------------------------------------------------------
+
+install_base_packages() {
+  local -a packages=(
+    curl wget sudo cron nano fail2ban putty-tools gnupg ca-certificates
+    lsb-release unzip chrony locales-all ufw rclone git acl rsync openssl
+    iproute2 logrotate
+  )
+  info "Installing base packages"
+  apt_install "${packages[@]}"
+  if ! is_dry_run; then
+    sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen 2>/dev/null || true
+    locale-gen >/dev/null 2>&1 || true
+  fi
+}
+
+php_extension_candidates() {
+  printf '%s\n' \
+    cli fpm common mysql curl gd mbstring intl xml zip bcmath soap opcache imagick redis readline
+}
+
+install_php_versions() {
+  local version ext package
+  local -a requested=()
+  info "Installing PHP ${OH_PHP_VERSIONS// /, } (panel/CLI runs on ${OH_PHP_CLI})"
+  for version in $(php_versions); do
+    for ext in $(php_extension_candidates); do
+      package="php${version}-${ext}"
+      if apt-cache show "$package" >/dev/null 2>&1; then
+        requested+=("$package")
+      else
+        warn "Package ${package} is not published for ${OH_OS_ID} ${OH_OS_CODENAME}; skipping."
+      fi
+    done
+  done
+  ((${#requested[@]} > 0)) || die "No PHP packages are available from the Sury repository. Check network access and the repository configuration."
+  apt_install "${requested[@]}"
+  command -v "php${OH_PHP_CLI}" >/dev/null 2>&1 \
+    || die "PHP ${OH_PHP_CLI} CLI was not installed; it is required by the OpenHosting panel."
+  mark_done php
+}
+
+install_nginx() {
+  local source
+  local -a distro_packages=()
+  source="$(resolve_nginx_source)"
+  info "Installing nginx (source selection: ${source})"
+  if [[ "$source" == "nginx.org" ]]; then
+    while read -r package; do
+      [[ -n "$package" ]] && distro_packages+=("$package")
+    done < <(installed_packages_matching 'nginx*'; installed_packages_matching 'libnginx-mod-*')
+    if ((${#distro_packages[@]} > 0)); then
+      info "Removing distribution nginx packages that conflict with nginx.org"
+      apt_remove "${distro_packages[@]}"
+    fi
+  fi
+  apt_install nginx
+  if ! is_dry_run && ! nginx_has_http3; then
+    die "The installed nginx does not provide --with-http_v3_module. Rerun with --nginx=nginx.org."
+  fi
+  oh_run systemctl enable nginx
+  mark_done nginx
+}
+
+install_mariadb() {
+  local series
+  series="$(mariadb_series)"
+  info "Installing MariaDB ${series}"
+  apt_install mariadb-server mariadb-client mariadb-backup
+  oh_run systemctl enable mariadb
+  oh_run systemctl restart mariadb
+  mark_done mariadb
+}
+
+setup_swap() {
+  local size="2G"
+  if [[ "$OH_SWAP" != "1" ]]; then
+    info "Skipping swap creation (--no-swap)"
+    return 0
+  fi
+  if [[ -n "$(swapon --show --noheadings 2>/dev/null || true)" ]]; then
+    ok "Swap is already enabled"
+    return 0
+  fi
+  info "Creating a ${size} swap file at /swapfile"
+  if is_dry_run; then
+    log "DRY-RUN: create ${size} /swapfile and register it in /etc/fstab"
+    return 0
+  fi
+  if command -v fallocate >/dev/null 2>&1; then
+    fallocate -l "$size" /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+  else
+    dd if=/dev/zero of=/swapfile bs=1M count=2048 status=none
+  fi
+  chmod 0600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+  grep -q '^/swapfile' /etc/fstab || printf '/swapfile none swap sw 0 0\n' >>/etc/fstab
+  ok "Swap enabled"
+}
+
+# ---------------------------------------------------------------------------
+# Valkey (Redis-compatible cache; OpenHosting never installs Redis)
+# ---------------------------------------------------------------------------
+
+OH_VALKEY_VERSION="${OH_VALKEY_VERSION:-9.2.1}"
+
+configure_valkey_distro() {
+  local conf="/etc/valkey/valkey.conf"
+  if is_dry_run; then
+    log "DRY-RUN: tune ${conf} (bind loopback, appendonly on)"
+    return 0
+  fi
+  [[ -f "$conf" ]] || die "Valkey configuration ${conf} is missing after installation."
+  [[ -f "${conf}.openhosting-orig" ]] || cp "$conf" "${conf}.openhosting-orig"
+  sed -i -E 's/^#?[[:space:]]*bind .*/bind 127.0.0.1 -::1/' "$conf"
+  sed -i -E 's/^#?[[:space:]]*appendonly .*/appendonly yes/' "$conf"
+  sed -i -E 's/^#?[[:space:]]*dir .*/dir \/var\/lib\/valkey/' "$conf"
+  install -d -m 0750 /var/lib/valkey
+  if getent group valkey >/dev/null 2>&1; then
+    chown -R valkey:valkey /var/lib/valkey
+  fi
+}
+
+write_valkey_unit() {
+  printf '%s\n' \
+    '[Unit]' \
+    'Description=Valkey in-memory data store (OpenHosting)' \
+    'After=network-online.target' \
+    'Wants=network-online.target' \
+    '' \
+    '[Service]' \
+    'Type=notify' \
+    'User=valkey' \
+    'Group=valkey' \
+    'ExecStart=/usr/local/bin/valkey-server /etc/valkey/valkey.conf' \
+    'ExecStop=/usr/local/bin/valkey-cli shutdown' \
+    'Restart=always' \
+    'RestartSec=2' \
+    'LimitNOFILE=10032' \
+    'RuntimeDirectory=valkey' \
+    'RuntimeDirectoryMode=0755' \
+    '' \
+    '[Install]' \
+    'WantedBy=multi-user.target' \
+    | write_file /etc/systemd/system/valkey.service 0644
+}
+
+install_valkey_from_source() {
+  local version="$OH_VALKEY_VERSION"
+  local url="https://github.com/valkey-io/valkey/archive/refs/tags/${version}.tar.gz"
+  local archive build_dir
+  info "Valkey is not packaged for ${OH_OS_ID} ${OH_OS_CODENAME}; building Valkey ${version} from source"
+  apt_install build-essential libssl-dev pkg-config
+  if is_dry_run; then
+    log "DRY-RUN: download and build ${url}"
+    return 0
+  fi
+  getent passwd valkey >/dev/null 2>&1 \
+    || useradd --system --home-dir /var/lib/valkey --shell /usr/sbin/nologin valkey
+  install -d -o valkey -g valkey -m 0750 /var/lib/valkey
+  archive="$(mktemp /tmp/valkey-XXXXXX.tar.gz)"
+  build_dir="$(mktemp -d /tmp/valkey-build-XXXXXX)"
+  curl -fsSL "$url" -o "$archive"
+  if [[ -n "${OH_VALKEY_SHA256:-}" ]]; then
+    printf '%s  %s\n' "$OH_VALKEY_SHA256" "$archive" | sha256sum -c -
+  else
+    warn "OH_VALKEY_SHA256 is not set; the Valkey source archive was not verified."
+  fi
+  tar -xzf "$archive" -C "$build_dir" --strip-components=1
+  make -C "$build_dir" -j"$(nproc)" BUILD_TLS=yes >/dev/null
+  make -C "$build_dir" install PREFIX=/usr/local >/dev/null
+  rm -rf "$archive" "$build_dir"
+  printf '%s\n' \
+    'bind 127.0.0.1 -::1' \
+    'protected-mode yes' \
+    'port 6379' \
+    'dir /var/lib/valkey' \
+    'appendonly yes' \
+    'maxmemory-policy allkeys-lru' \
+    'save 900 1' \
+    'save 300 10' \
+    'save 60 10000' \
+    | write_file /etc/valkey/valkey.conf 0640
+  write_valkey_unit
+  ok "Valkey ${version} built and configured"
+}
+
+install_valkey() {
+  local source
+  source="$(resolve_valkey_source)"
+  info "Installing Valkey (source selection: ${source})"
+  if [[ "$source" == "distro" ]]; then
+    apt_install valkey-server valkey-tools
+    configure_valkey_distro
+    oh_run systemctl enable valkey-server
+    oh_run systemctl restart valkey-server
+  else
+    install_valkey_from_source
+    oh_run systemctl daemon-reload
+    oh_run systemctl enable valkey
+    oh_run systemctl restart valkey
+  fi
+  mark_done valkey
+}
+
+# ---------------------------------------------------------------------------
+# Application runtimes for sites
+# ---------------------------------------------------------------------------
+
+OH_NVM_DIR="${OH_NVM_DIR:-/usr/local/nvm}"
+OH_NODE_VERSION="${OH_NODE_VERSION:-22}"
+
+install_node_runtime() {
+  if [[ ! -d "${OH_NVM_DIR}/.git" ]]; then
+    info "Installing nvm and Node.js ${OH_NODE_VERSION} for Node.js sites"
+    if is_dry_run; then
+      log "DRY-RUN: git clone nvm into ${OH_NVM_DIR} and install Node.js ${OH_NODE_VERSION}"
+      return 0
+    fi
+    git clone --depth 1 https://github.com/nvm-sh/nvm.git "$OH_NVM_DIR"
+    # shellcheck disable=SC1091
+    . "${OH_NVM_DIR}/nvm.sh"
+    nvm install "$OH_NODE_VERSION" >/dev/null
+    nvm alias default "$OH_NODE_VERSION" >/dev/null
+    printf '%s\n' \
+      "export NVM_DIR=\"${OH_NVM_DIR}\"" \
+      '[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"' \
+      | write_file /etc/profile.d/openhosting-nvm.sh 0644
+  else
+    ok "nvm is already installed"
+  fi
+}
+
+install_python_runtime() {
+  info "Installing the Python runtime for Python sites"
+  apt_install python3 python3-venv python3-dev python3-pip
+}
+
+# ---------------------------------------------------------------------------
+# Secrets, database bootstrap and panel user
+# ---------------------------------------------------------------------------
+
+random_password() {
+  local length="${1:-32}"
+  openssl rand -base64 64 | tr -dc 'A-Za-z0-9' | cut -c1-"$length"
+}
+
+mariadb_root_cnf() { printf '%s/db-root.cnf' "$OH_SECRETS"; }
+panel_db_cnf()     { printf '%s/db-panel.cnf' "$OH_SECRETS"; }
+
+tune_mariadb() {
+  printf '%s\n' \
+    '[mysqld]' \
+    'bind-address = 127.0.0.1' \
+    'skip-name-resolve' \
+    'character-set-server = utf8mb4' \
+    'collation-server = utf8mb4_unicode_ci' \
+    'innodb_file_per_table = 1' \
+    'local_infile = 0' \
+    'max_connections = 500' \
+    | write_file /etc/mysql/mariadb.conf.d/99-openhosting.cnf 0644
+}
+
+configure_mariadb() {
+  local root_cnf panel_cnf root_pw panel_pw
+  root_cnf="$(mariadb_root_cnf)"
+  panel_cnf="$(panel_db_cnf)"
+  if is_dry_run; then
+    log "DRY-RUN: tune MariaDB, create the openhosting database and store credentials in ${OH_SECRETS}"
+    return 0
+  fi
+  install -d -m 0700 "$OH_SECRETS"
+  info "Hardening MariaDB and creating the panel database"
+  tune_mariadb
+  systemctl restart mariadb
+  if [[ -f "$root_cnf" && -f "$panel_cnf" ]]; then
+    ok "MariaDB credentials already exist in ${OH_SECRETS}"
+    return 0
+  fi
+  root_pw="$(random_password 40)"
+  panel_pw="$(random_password 40)"
+  mariadb --protocol=socket -uroot <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket OR mysql_native_password USING PASSWORD('${root_pw}');
+DROP DATABASE IF EXISTS test;
+DELETE FROM mysql.global_priv WHERE User = '';
+CREATE DATABASE IF NOT EXISTS \`openhosting\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS 'openhosting'@'localhost' IDENTIFIED BY '${panel_pw}';
+ALTER USER 'openhosting'@'localhost' IDENTIFIED BY '${panel_pw}';
+GRANT ALL PRIVILEGES ON \`openhosting\`.* TO 'openhosting'@'localhost';
+FLUSH PRIVILEGES;
+SQL
+  printf '[client]\nuser=root\npassword=%s\n' "$root_pw" | write_file "$root_cnf" 0600
+  printf '[client]\nuser=openhosting\npassword=%s\ndatabase=openhosting\n' "$panel_pw" | write_file "$panel_cnf" 0600
+  ok "MariaDB root and panel credentials written to ${OH_SECRETS}"
+}
+
+create_panel_user() {
+  local dir
+  if getent passwd "$OH_USER" >/dev/null 2>&1; then
+    ok "System user ${OH_USER} already exists"
+  else
+    info "Creating the ${OH_USER} system user"
+    oh_run useradd --create-home --home-dir "$OH_HOME" --shell /bin/bash \
+      --comment "${OH_NAME} panel" "$OH_USER"
+    oh_run usermod --lock "$OH_USER"
+  fi
+  for dir in "$OH_HOME/htdocs" "$OH_HOME/logs" "$OH_HOME/tmp" "$OH_HOME/backups" \
+    "$OH_HOME/.ssh" "$OH_STATE" "$OH_STATE_STAGES" "$OH_LOG_DIR" "$OH_SSL" \
+    "$OH_SECRETS" "$OH_APP_DIR/releases" "$OH_APP_DIR/shared"; do
+    if is_dry_run; then
+      log "DRY-RUN: install -d ${dir}"
+    else
+      install -d -m 0755 "$dir"
+    fi
+  done
+  if ! is_dry_run; then
+    chown -R "${OH_USER}:${OH_USER}" "$OH_HOME" "$OH_APP_DIR"
+    chown -R "${OH_USER}:adm" "$OH_LOG_DIR"
+    chmod 0750 "$OH_LOG_DIR"
+    chmod 0700 "$OH_HOME/.ssh"
+    chmod 0700 "$OH_SECRETS"
+  fi
+  mark_done panel-user
+}
+
+# ---------------------------------------------------------------------------
+# Panel deployment
+# ---------------------------------------------------------------------------
+
+ensure_composer() {
+  if command -v composer >/dev/null 2>&1; then
+    command -v composer
+    return 0
+  fi
+  if [[ -x /usr/local/bin/composer ]]; then
+    printf '/usr/local/bin/composer'
+    return 0
+  fi
+  if is_dry_run; then
+    log "DRY-RUN: install composer into /usr/local/bin"
+    printf '/usr/local/bin/composer'
+    return 0
+  fi
+  curl -fsSL https://getcomposer.org/installer -o /tmp/openhosting-composer-setup.php
+  "php${OH_PHP_CLI}" /tmp/openhosting-composer-setup.php --install-dir=/usr/local/bin --filename=composer --quiet
+  rm -f /tmp/openhosting-composer-setup.php
+  printf '/usr/local/bin/composer'
+}
+
+composer_install() {
+  local dir="$1" composer
+  composer="$(ensure_composer)"
+  if is_dry_run; then
+    log "DRY-RUN: composer install in ${dir}"
+    return 0
+  fi
+  ( cd "$dir" && COMPOSER_ALLOW_SUPERUSER=1 "php${OH_PHP_CLI}" "$composer" install \
+      --no-dev --no-interaction --no-progress --optimize-autoloader --classmap-authoritative )
+}
+
+fetch_release() {
+  local dest="$1" archive url
+  if [[ -n "${OPENHOSTING_SRC:-}" ]]; then
+    [[ -d "$OPENHOSTING_SRC" ]] || die "OPENHOSTING_SRC=${OPENHOSTING_SRC} is not a directory."
+    info "Deploying from the local checkout ${OPENHOSTING_SRC}"
+    if is_dry_run; then
+      log "DRY-RUN: rsync ${OPENHOSTING_SRC}/ -> ${dest}/"
+      return 0
+    fi
+    rsync -a --delete \
+      --exclude '.git' --exclude 'vendor' --exclude 'node_modules' \
+      --exclude 'docker' --exclude '.github' --exclude 'tests' \
+      --exclude 'docs' --exclude 'plans' \
+      "${OPENHOSTING_SRC}/" "${dest}/"
+    return 0
+  fi
+  url="https://github.com/${OPENHOSTING_REPO}/archive/refs/heads/${OPENHOSTING_VERSION}.tar.gz"
+  case "$OPENHOSTING_VERSION" in
+    v[0-9]*) url="https://github.com/${OPENHOSTING_REPO}/archive/refs/tags/${OPENHOSTING_VERSION}.tar.gz" ;;
+  esac
+  info "Downloading ${url}"
+  if is_dry_run; then
+    log "DRY-RUN: download ${url} into ${dest}"
+    return 0
+  fi
+  archive="$(mktemp /tmp/openhosting-XXXXXX.tar.gz)"
+  curl -fsSL "$url" -o "$archive"
+  if [[ -n "${OPENHOSTING_SHA256:-}" ]]; then
+    printf '%s  %s\n' "$OPENHOSTING_SHA256" "$archive" | sha256sum -c -
+  else
+    warn "OPENHOSTING_SHA256 is not set; the release archive was not verified."
+  fi
+  tar -xzf "$archive" -C "$dest" --strip-components=1
+  rm -f "$archive"
+}
+
+deploy_panel() {
+  local release_dir
+  release_dir="${OH_APP_DIR}/releases/$(date '+%Y%m%d%H%M%S')"
+  step "Deploying ${OH_NAME} ${OPENHOSTING_VERSION}"
+  if is_dry_run; then
+    log "DRY-RUN: deploy into ${release_dir}, composer install, link ${OH_APP_DIR}/current"
+    mark_done panel-code
+    return 0
+  fi
+  install -d -m 0755 "$release_dir"
+  fetch_release "$release_dir"
+  composer_install "$release_dir"
+  install -d -m 0775 "$release_dir/var/cache" "$release_dir/var/log" "$release_dir/var/sessions"
+  ln -sfn "${OH_APP_DIR}/shared/.env" "$release_dir/.env"
+  ln -sfn "$release_dir" "${OH_APP_DIR}/current"
+  chown -R "${OH_USER}:${OH_USER}" "$release_dir"
+  if [[ -f "$release_dir/bin/ohctl" ]]; then
+    install -m 0755 "$release_dir/bin/ohctl" "${OH_BIN}/ohctl"
+  fi
+  if [[ -f "$release_dir/bin/ohsite" ]]; then
+    install -m 0755 "$release_dir/bin/ohsite" "${OH_BIN}/ohsite"
+  fi
+  # keep only the five most recent releases
+  find "${OH_APP_DIR}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
+    | sort -rn | awk 'NR > 5 {print $2}' | xargs -r rm -rf
+  mark_done panel-code
+}
+
+write_panel_config() {
+  local env_file="${OH_APP_DIR}/shared/.env" app_key db_password fqdn
+  if [[ -f "$env_file" ]]; then
+    ok "Panel configuration already present at ${env_file}"
+    return 0
+  fi
+  if is_dry_run; then
+    log "DRY-RUN: write ${env_file}"
+    return 0
+  fi
+  app_key="$(random_password 48)"
+  db_password="$(awk -F= '/^password=/{print $2; exit}' "$(panel_db_cnf)")"
+  [[ -n "$db_password" ]] || die "Unable to read the panel database password from $(panel_db_cnf)."
+  fqdn="$(hostname -f 2>/dev/null || hostname)"
+  cat <<EOF | write_file "$env_file" 0640
+APP_NAME=OpenHosting
+APP_ENV=production
+APP_KEY=${app_key}
+APP_URL=https://${fqdn}:${OH_PANEL_PORT}
+APP_TIMEZONE=UTC
+
+DB_ENGINE=${DB_ENGINE}
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_DATABASE=openhosting
+DB_USERNAME=openhosting
+DB_PASSWORD=${db_password}
+
+VALKEY_HOST=127.0.0.1
+VALKEY_PORT=6379
+
+OPENHOSTING_LOG_DIR=${OH_LOG_DIR}
+OPENHOSTING_STATE_DIR=${OH_STATE}
+OPENHOSTING_PANEL_PORT=${OH_PANEL_PORT}
+EOF
+  chown "root:${OH_USER}" "$env_file"
+  ok "Panel configuration written to ${env_file}"
+}
+
+run_migrations() {
+  local current="${OH_APP_DIR}/current"
+  step "Applying database migrations"
+  if [[ ! -f "${current}/bin/ohctl" ]]; then
+    warn "bin/ohctl is missing; skipping migrations."
+    return 0
+  fi
+  if is_dry_run; then
+    log "DRY-RUN: php${OH_PHP_CLI} ${current}/bin/ohctl db:migrate --force"
+    return 0
+  fi
+  oh_run runuser -u "$OH_USER" -- "php${OH_PHP_CLI}" "${current}/bin/ohctl" db:migrate --force
+}
+
+# ---------------------------------------------------------------------------
+# PHP-FPM pool, TLS and nginx
+# ---------------------------------------------------------------------------
+
+configure_panel_fpm() {
+  local pool_dir="/etc/php/${OH_PHP_CLI}/fpm/pool.d"
+  local sessions="${OH_APP_DIR}/shared/sessions"
+  step "Configuring the panel PHP-FPM pool (PHP ${OH_PHP_CLI})"
+  if is_dry_run; then
+    log "DRY-RUN: write ${pool_dir}/openhosting.conf"
+    return 0
+  fi
+  [[ -d "$pool_dir" ]] || die "PHP-FPM pool directory ${pool_dir} is missing; PHP ${OH_PHP_CLI} FPM was not installed."
+  install -d -m 0755 "$sessions" /run/php
+  chown -R "${OH_USER}:${OH_USER}" "$sessions"
+  printf '%s\n' \
+    '[openhosting]' \
+    "user = ${OH_USER}" \
+    "group = ${OH_USER}" \
+    'listen = /run/php/openhosting.sock' \
+    'listen.owner = www-data' \
+    'listen.group = www-data' \
+    'listen.mode = 0660' \
+    'pm = dynamic' \
+    'pm.max_children = 12' \
+    'pm.start_servers = 2' \
+    'pm.min_spare_servers = 1' \
+    'pm.max_spare_servers = 4' \
+    'pm.max_requests = 500' \
+    "chdir = ${OH_APP_DIR}/current" \
+    'catch_workers_output = yes' \
+    'decorate_workers_output = no' \
+    "php_admin_value[error_log] = ${OH_LOG_DIR}/panel-php-error.log" \
+    'php_admin_flag[log_errors] = on' \
+    'php_admin_value[upload_max_filesize] = 512M' \
+    'php_admin_value[post_max_size] = 512M' \
+    'php_admin_value[max_execution_time] = 300' \
+    'php_admin_value[memory_limit] = 512M' \
+    "php_admin_value[session.save_path] = ${sessions}" \
+    'php_admin_value[date.timezone] = UTC' \
+    'php_admin_value[expose_php] = Off' \
+    "php_admin_value[open_basedir] = ${OH_APP_DIR}:${OH_HOME}:/tmp:/usr/share/php" \
+    | write_file "${pool_dir}/openhosting.conf" 0644
+  oh_run systemctl enable "php${OH_PHP_CLI}-fpm"
+  oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
+  mark_done panel-fpm
+}
+
+ensure_panel_certificate() {
+  local fqdn
+  if [[ -f "${OH_SSL}/panel.crt" && -f "${OH_SSL}/panel.key" ]]; then
+    ok "Panel TLS certificate already present"
+    return 0
+  fi
+  fqdn="$(hostname -f 2>/dev/null || hostname)"
+  info "Generating a self-signed TLS certificate for ${fqdn} (replace it with Let's Encrypt from the panel)"
+  if is_dry_run; then
+    log "DRY-RUN: openssl self-signed certificate in ${OH_SSL}"
+    return 0
+  fi
+  install -d -m 0700 "$OH_SSL"
+  openssl req -x509 -nodes -newkey rsa:4096 -days 3650 -sha256 \
+    -subj "/CN=${fqdn}/O=${OH_NAME}" \
+    -keyout "${OH_SSL}/panel.key" -out "${OH_SSL}/panel.crt" >/dev/null 2>&1
+  chmod 0600 "${OH_SSL}/panel.key"
+  chmod 0644 "${OH_SSL}/panel.crt"
+  mark_done panel-tls
+}
+
+write_nginx_globals() {
+  printf '%s\n' \
+    '# Managed by OpenHosting: global TLS settings and the HTTP/3 catch-all server.' \
+    'ssl_protocols TLSv1.2 TLSv1.3;' \
+    'ssl_prefer_server_ciphers off;' \
+    'ssl_session_cache shared:OpenHostingSSL:10m;' \
+    'ssl_session_timeout 1d;' \
+    'ssl_session_tickets off;' \
+    '' \
+    'map $http_upgrade $connection_upgrade {' \
+    "    default upgrade;" \
+    "    ''      close;" \
+    '}' \
+    '' \
+    '# The only server allowed to use quic reuseport: vhosts must not repeat it.' \
+    'server {' \
+    '    listen 80 default_server;' \
+    '    listen [::]:80 default_server;' \
+    '    listen 443 ssl default_server;' \
+    '    listen [::]:443 ssl default_server;' \
+    '    listen 443 quic default_server reuseport;' \
+    '    listen [::]:443 quic default_server reuseport;' \
+    '    http2 on;' \
+    '    http3 on;' \
+    '    server_name _;' \
+    "    ssl_certificate ${OH_SSL}/panel.crt;" \
+    "    ssl_certificate_key ${OH_SSL}/panel.key;" \
+    "    add_header alt-svc 'h3=\":443\"; ma=86400' always;" \
+    '    return 444;' \
+    '}' \
+    | write_file /etc/nginx/conf.d/00-openhosting-globals.conf 0644
+}
+
+write_panel_vhost() {
+  printf '%s\n' \
+    '# Managed by OpenHosting: the panel itself.' \
+    'server {' \
+    "    listen ${OH_PANEL_PORT} ssl;" \
+    "    listen [::]:${OH_PANEL_PORT} ssl;" \
+    '    http2 on;' \
+    '    server_name _;' \
+    "    root ${OH_APP_DIR}/current/public;" \
+    '    index index.php;' \
+    "    ssl_certificate ${OH_SSL}/panel.crt;" \
+    "    ssl_certificate_key ${OH_SSL}/panel.key;" \
+    "    access_log ${OH_LOG_DIR}/panel-access.log;" \
+    "    error_log ${OH_LOG_DIR}/panel-error.log warn;" \
+    '    client_max_body_size 512m;' \
+    '    add_header X-Frame-Options SAMEORIGIN always;' \
+    '    add_header X-Content-Type-Options nosniff always;' \
+    '    add_header Referrer-Policy strict-origin-when-cross-origin always;' \
+    '' \
+    '    location / {' \
+    '        try_files $uri $uri/ /index.php?$query_string;' \
+    '    }' \
+    '' \
+    '    location ~ \.php$ {' \
+    '        include fastcgi_params;' \
+    '        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;' \
+    '        fastcgi_param HTTPS on;' \
+    '        fastcgi_pass unix:/run/php/openhosting.sock;' \
+    '        fastcgi_read_timeout 300;' \
+    '    }' \
+    '' \
+    '    location ~ /\.(?!well-known) {' \
+    '        deny all;' \
+    '    }' \
+    '}' \
+    | write_file /etc/nginx/sites-available/openhosting.conf 0644
+}
+
+configure_nginx() {
+  step "Configuring nginx (HTTP/3 enabled)"
+  if is_dry_run; then
+    log "DRY-RUN: write nginx globals and the panel vhost, then nginx -t"
+    return 0
+  fi
+  write_nginx_globals
+  write_panel_vhost
+  install -d -m 0755 /etc/nginx/sites-enabled
+  ln -sfn /etc/nginx/sites-available/openhosting.conf /etc/nginx/sites-enabled/00-openhosting.conf
+  if [[ -L /etc/nginx/sites-enabled/default ]]; then
+    info "Disabling the distribution default site (it owns default_server on port 80)"
+    rm -f /etc/nginx/sites-enabled/default
+  fi
+  nginx -t
+  oh_run systemctl enable nginx
+  oh_run systemctl reload nginx
+  mark_done nginx-config
+}
+
+# ---------------------------------------------------------------------------
+# Privilege separation, firewall and cron
+# ---------------------------------------------------------------------------
+
+configure_sudoers() {
+  local file="/etc/sudoers.d/openhosting"
+  step "Configuring the sudoers allowlist"
+  if is_dry_run; then
+    log "DRY-RUN: write ${file} (openhosting may run ${OH_BIN}/ohctl as root)"
+    return 0
+  fi
+  printf '%s\n' \
+    '# Managed by OpenHosting: the panel may only invoke the OpenHosting CLI.' \
+    "Cmnd_Alias OPENHOSTING_CTL = ${OH_BIN}/ohctl" \
+    'Defaults:openhosting !requiretty' \
+    'openhosting ALL=(root) NOPASSWD: OPENHOSTING_CTL' \
+    | write_file "$file" 0440
+  chown root:root "$file"
+  visudo -cf "$file" >/dev/null || die "Generated ${file} is not a valid sudoers file."
+  ok "sudoers allowlist validated"
+}
+
+configure_firewall() {
+  local ssh_port
+  step "Configuring the firewall (UFW)"
+  if is_dry_run; then
+    log "DRY-RUN: allow ssh, 80/tcp, 443/tcp, 443/udp and ${OH_PANEL_PORT}/tcp, then enable UFW"
+    return 0
+  fi
+  ssh_port="$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}' || true)"
+  ssh_port="${ssh_port:-22}"
+  ufw allow "${ssh_port}/tcp" >/dev/null
+  ufw allow 80/tcp >/dev/null
+  ufw allow 443/tcp >/dev/null
+  ufw allow 443/udp >/dev/null
+  ufw allow "${OH_PANEL_PORT}/tcp" >/dev/null
+  ufw --force enable >/dev/null
+  ok "UFW enabled (ssh/${ssh_port}, 80, 443, 443/udp, ${OH_PANEL_PORT})"
+}
+
+configure_cron() {
+  step "Installing cron jobs"
+  if is_dry_run; then
+    log "DRY-RUN: write /etc/cron.d/openhosting"
+    return 0
+  fi
+  printf '%s\n' \
+    'SHELL=/bin/bash' \
+    'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+    'MAILTO=""' \
+    "15 3 * * * root ${OH_BIN}/ohctl db:backup --all >> ${OH_LOG_DIR}/db-backup.log 2>&1" \
+    "30 4 * * * root ${OH_BIN}/ohctl backup:run --scheduled >> ${OH_LOG_DIR}/backup.log 2>&1" \
+    | write_file /etc/cron.d/openhosting 0644
+  ok "Nightly database dumps scheduled for 03:15"
+}
+
+# ---------------------------------------------------------------------------
+# Verification and reporting
+# ---------------------------------------------------------------------------
+
+verify_installation() {
+  local code
+  step "Verifying the installation"
+  if is_dry_run; then
+    log "DRY-RUN: nginx -t, MariaDB connectivity, panel HTTPS response"
+    return 0
+  fi
+  nginx -t
+  mariadb --defaults-file="$(mariadb_root_cnf)" -e 'SELECT 1' >/dev/null
+  systemctl is-active --quiet nginx || die "nginx is not running; see journalctl -u nginx"
+  systemctl is-active --quiet mariadb || die "MariaDB is not running; see journalctl -u mariadb"
+  systemctl is-active --quiet "php${OH_PHP_CLI}-fpm" || die "PHP-FPM ${OH_PHP_CLI} is not running"
+  code="$(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:${OH_PANEL_PORT}/" || true)"
+  case "$code" in
+    000) die "The panel is not reachable on https://127.0.0.1:${OH_PANEL_PORT}/; check ${OH_LOG_DIR}/panel-error.log" ;;
+    200|302|303) ok "Panel responded with HTTP ${code}" ;;
+    *) warn "Panel responded with HTTP ${code}; check ${OH_LOG_DIR}/panel-error.log" ;;
+  esac
+  if nginx_has_http3; then
+    ok "nginx $(nginx_version) supports HTTP/3 (QUIC on 443/udp)"
+  else
+    warn "nginx does not support HTTP/3; run 'ohctl site:set:http3' after switching to nginx.org"
+  fi
+  mark_done verified
+}
+
+print_summary() {
+  local fqdn url
+  fqdn="$(hostname -f 2>/dev/null || hostname)"
+  url="https://${fqdn}:${OH_PANEL_PORT}"
+  printf '\n' >&2
+  printf '%s%s is installed%s\n' "$c_green$c_bold" "$OH_NAME" "$c_reset" >&2
+  printf '  Panel:      %s\n' "$url" >&2
+  printf '  Docs:       /opt/openhosting/current/docs\n' >&2
+  printf '  Logs:       %s\n' "$OH_LOG_DIR" >&2
+  printf '  PHP:        sites %s | panel %s\n' "${OH_PHP_VERSIONS// /, }" "$OH_PHP_CLI" >&2
+  printf '  Platform:   %s %s (%s) %s\n' "$OH_OS_ID" "$OH_OS_VERSION" "$OH_OS_CODENAME" "$OH_ARCH" >&2
+  printf '  Database:   MariaDB %s\n' "$(mariadb_series)" >&2
+  printf '  Cache:      Valkey (127.0.0.1:6379)\n' >&2
+  printf '  HTTP/3:     enabled by default (443/udp), activates with a trusted certificate\n' >&2
+  printf '\n' >&2
+  printf 'Next steps:\n' >&2
+  printf '  1. Open %s and accept the self-signed certificate.\n' "$url" >&2
+  printf '  2. Create the administrator account in the setup wizard.\n' >&2
+  printf "  3. Point your domain at this server, add the site, then issue a Let's Encrypt certificate from the panel.\n" >&2
+  printf '\n' >&2
+}
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+require_root() {
+  [[ "$(id -u)" -eq 0 ]] || die "Run as root: sudo bash install.sh"
+}
+
+preflight() {
+  step "Preflight checks"
+  require_root
+  install -d -m 0755 "$OH_LOG_DIR" 2>/dev/null || true
+  assert_panel_port
+  detect_os
+  assert_supported_platform
+  validate_db_engine >/dev/null
+  assert_panel_php
+  if [[ "$OH_UPDATE" != "1" ]]; then
+    assert_disk_space
+    assert_ports_free
+  fi
+  assert_hostname_resolves
+  ok "Preflight checks passed"
+}
+
+run_install() {
+  configure_repositories
+  step "Installing system packages"
+  install_base_packages
+  setup_swap
+  install_mariadb
+  install_valkey
+  install_php_versions
+  install_nginx
+  install_node_runtime
+  install_python_runtime
+  mark_done services
+  create_panel_user
+  configure_mariadb
+  deploy_panel
+  write_panel_config
+  run_migrations
+  configure_panel_fpm
+  ensure_panel_certificate
+  configure_nginx
+  configure_sudoers
+  configure_firewall
+  configure_cron
+  verify_installation
+}
+
+run_update() {
+  info "Updating ${OH_NAME}; sites, databases and certificates are preserved"
+  configure_repositories
+  install_base_packages
+  install_php_versions
+  install_nginx
+  if ! command -v valkey-server >/dev/null 2>&1; then
+    install_valkey
+  fi
+  deploy_panel
+  write_panel_config
+  run_migrations
+  configure_panel_fpm
+  ensure_panel_certificate
+  configure_nginx
+  configure_sudoers
+  configure_firewall
+  configure_cron
+  oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
+  verify_installation
+}
+
+trap_handler() {
+  local exit_code=$?
+  error "Installer failed with exit code ${exit_code}. Full log: ${OH_LOG_FILE}"
+  exit "$exit_code"
+}
+
+main() {
+  parse_args "$@"
+  printf '\n%s%s installer%s\n' "$c_bold" "$OH_NAME" "$c_reset" >&2
+  printf 'mode=%s dry-run=%s panel-port=%s nginx=%s valkey=%s php=%s\n' \
+    "$([[ "$OH_UPDATE" == "1" ]] && echo update || echo install)" \
+    "$OH_DRY_RUN" "$OH_PANEL_PORT" "$OH_NGINX_SOURCE" "$OH_VALKEY_SOURCE" "${OH_PHP_VERSIONS// /, }" >&2
+  preflight
+  if [[ "$OH_UPDATE" == "1" ]]; then
+    run_update
+  else
+    run_install
+  fi
+  print_summary
+  if is_dry_run; then
+    info "Dry run finished; no changes were made."
+  fi
+}
+
+if [[ "${OPENHOSTING_LIB_ONLY:-0}" != "1" ]]; then
+  trap 'trap_handler' ERR
+  main "$@"
+fi

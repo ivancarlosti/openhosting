@@ -1,0 +1,26 @@
+# Dependencies
+/vendor/
+/node_modules/
+
+# Local configuration
+.env
+.env.local
+/docker/.env
+
+# Runtime state
+/var/
+/tmp/
+*.log
+*.pid
+*.sock
+.phpunit.cache/
+.phpunit.result.cache
+.php-cs-fixer.cache
+/build/
+/dist/
+composer.phar
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store

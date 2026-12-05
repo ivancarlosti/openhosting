@@ -1,0 +1,183 @@
+#!/usr/bin/env bats
+#
+# Tests for the OpenHosting installer. The script is sourced in library mode,
+# so nothing in this suite touches the host system.
+
+setup() {
+  export OPENHOSTING_LIB_ONLY=1
+  # shellcheck source=/dev/null
+  source "${BATS_TEST_DIRNAME}/../../install.sh"
+  OH_STATE_STAGES="$(mktemp -d)"
+}
+
+teardown() {
+  rm -rf "$OH_STATE_STAGES"
+}
+
+@test "validate_db_engine accepts MariaDB 12.3" {
+  run validate_db_engine MARIADB_12.3
+  [ "$status" -eq 0 ]
+  [ "$output" = "MARIADB_12.3" ]
+}
+
+@test "validate_db_engine rejects MySQL with a MariaDB hint" {
+  run validate_db_engine MYSQL_8.0
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"MariaDB 12.x"* ]]
+}
+
+@test "validate_db_engine rejects MariaDB 11.x" {
+  run validate_db_engine MARIADB_11.4
+  [ "$status" -ne 0 ]
+}
+
+@test "validate_db_engine rejects unknown engines" {
+  run validate_db_engine POSTGRES_16
+  [ "$status" -ne 0 ]
+}
+
+@test "mariadb_series extracts the version series" {
+  run mariadb_series MARIADB_12.3
+  [ "$output" = "12.3" ]
+}
+
+@test "php_versions exposes 8.2 through 8.6 and nothing older" {
+  run php_versions
+  [ "$status" -eq 0 ]
+  [ "$output" = "8.2
+8.3
+8.4
+8.5
+8.6" ]
+}
+
+@test "panel PHP must be part of the supported site versions" {
+  OH_PHP_CLI=8.5
+  run assert_panel_php
+  [ "$status" -eq 0 ]
+
+  OH_PHP_CLI=7.4
+  run assert_panel_php
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not part of OH_PHP_VERSIONS"* ]]
+}
+
+@test "resolve_nginx_source keeps a distro nginx that has HTTP/3" {
+  nginx_has_http3() { return 0; }
+  OH_NGINX_SOURCE=auto
+  run resolve_nginx_source
+  [ "$output" = "distro" ]
+}
+
+@test "resolve_nginx_source falls back to nginx.org without HTTP/3" {
+  nginx_has_http3() { return 1; }
+  OH_NGINX_SOURCE=auto
+  run resolve_nginx_source
+  [ "$output" = "nginx.org" ]
+}
+
+@test "resolve_nginx_source honours an explicit override" {
+  nginx_has_http3() { return 0; }
+  OH_NGINX_SOURCE=nginx.org
+  run resolve_nginx_source
+  [ "$output" = "nginx.org" ]
+
+  OH_NGINX_SOURCE=bogus
+  run resolve_nginx_source
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Invalid --nginx value"* ]]
+}
+
+@test "nginx_has_http3 reads the compiled-in module list" {
+  nginx_installed() { return 0; }
+  nginx() { printf '%s\n' 'nginx version: nginx/1.29.0' 'configure arguments: --with-http_v2_module --with-http_v3_module'; }
+  run nginx_has_http3
+  [ "$status" -eq 0 ]
+
+  nginx() { printf '%s\n' 'nginx version: nginx/1.24.0' 'configure arguments: --with-http_v2_module'; }
+  run nginx_has_http3
+  [ "$status" -ne 0 ]
+}
+
+@test "resolve_valkey_source prefers the distro package and falls back to source" {
+  valkey_package_available() { return 0; }
+  OH_VALKEY_SOURCE=auto
+  run resolve_valkey_source
+  [ "$output" = "distro" ]
+
+  valkey_package_available() { return 1; }
+  run resolve_valkey_source
+  [ "$output" = "source" ]
+
+  OH_VALKEY_SOURCE=bogus
+  run resolve_valkey_source
+  [ "$status" -ne 0 ]
+}
+
+@test "mark_done and is_done track install stages" {
+  ! is_done php
+  mark_done php
+  run is_done php
+  [ "$status" -eq 0 ]
+  run is_done nginx
+  [ "$status" -ne 0 ]
+}
+
+@test "assert_panel_port rejects privileged and invalid ports" {
+  OH_PANEL_PORT=80
+  run assert_panel_port
+  [ "$status" -ne 0 ]
+
+  OH_PANEL_PORT=abc
+  run assert_panel_port
+  [ "$status" -ne 0 ]
+
+  OH_PANEL_PORT=8443
+  run assert_panel_port
+  [ "$status" -eq 0 ]
+}
+
+@test "parse_args understands installer flags" {
+  OH_PANEL_PORT=8443
+  parse_args --update --dry-run --no-swap --panel-port=9443 --nginx=nginx.org --valkey=source
+  [ "$OH_UPDATE" = "1" ]
+  [ "$OH_DRY_RUN" = "1" ]
+  [ "$OH_SWAP" = "0" ]
+  [ "$OH_PANEL_PORT" = "9443" ]
+  [ "$OH_NGINX_SOURCE" = "nginx.org" ]
+  [ "$OH_VALKEY_SOURCE" = "source" ]
+}
+
+@test "parse_args rejects unknown flags" {
+  run parse_args --wat
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Unknown option"* ]]
+}
+
+@test "nginx globals declare QUIC reuseport exactly once and enable HTTP/3" {
+  write_file() { cat; }
+  output="$(write_nginx_globals)"
+  [ "$(grep -c '443 quic' <<<"$output")" -eq 2 ]
+  [ "$(grep -c 'reuseport;' <<<"$output")" -eq 2 ]
+  [ "$(grep -c 'http3 on;' <<<"$output")" -eq 1 ]
+  [ "$(grep -c 'http2 on;' <<<"$output")" -eq 1 ]
+  [[ "$output" == *"alt-svc"* ]]
+  [[ "$output" == *"default_server"* ]]
+}
+
+@test "panel vhost never duplicates quic or reuseport" {
+  write_file() { cat; }
+  output="$(write_panel_vhost)"
+  [[ "$output" == *"listen 8443 ssl;"* ]]
+  [[ "$output" != *"quic"* ]]
+  [[ "$output" != *"reuseport"* ]]
+  [[ "$output" == *"http2 on;"* ]]
+  [[ "$output" == *"unix:/run/php/openhosting.sock"* ]]
+}
+
+@test "panel vhost renders escaped PHP location blocks" {
+  write_file() { cat; }
+  output="$(write_panel_vhost)"
+  [[ "$output" == *'location ~ \.php$ {'* ]]
+  [[ "$output" == *'location ~ /\.(?!well-known) {'* ]]
+}

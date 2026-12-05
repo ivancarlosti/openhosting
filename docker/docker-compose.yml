@@ -1,0 +1,83 @@
+# OpenHosting local development stack.
+# Production hosts are installed with install.sh; this file is for development
+# and CI only.
+
+name: openhosting
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: openhosting/app:dev
+    working_dir: /app
+    command: ["sleep", "infinity"]
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      DB_ENGINE: ${DB_ENGINE:-MARIADB_12.3}
+      OPENHOSTING_DB_HOST: mariadb
+      OPENHOSTING_DB_PORT: "3306"
+      OPENHOSTING_DB_NAME: ${MARIADB_DATABASE:-openhosting}
+      OPENHOSTING_DB_USER: ${MARIADB_USER:-openhosting}
+      OPENHOSTING_DB_PASSWORD: ${MARIADB_PASSWORD:-openhosting}
+      OPENHOSTING_VALKEY_HOST: valkey
+      OPENHOSTING_VALKEY_PORT: "6379"
+      OPENHOSTING_VALKEY_PASSWORD: ${VALKEY_PASSWORD:-openhosting}
+    volumes:
+      - ..:/app
+      - composer-cache:/root/.cache/composer
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+    networks: [openhosting]
+
+  mariadb:
+    image: mariadb:12.3
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-root}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-openhosting}
+      MARIADB_USER: ${MARIADB_USER:-openhosting}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:-openhosting}
+    ports:
+      - "${MARIADB_PORT:-13306}:3306"
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [openhosting]
+
+  valkey:
+    image: valkey/valkey:9.2-alpine
+    command:
+      - valkey-server
+      - --requirepass
+      - ${VALKEY_PASSWORD:-openhosting}
+      - --appendonly
+      - "yes"
+    ports:
+      - "${VALKEY_PORT:-16379}:6379"
+    volumes:
+      - valkey-data:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-a", "${VALKEY_PASSWORD:-openhosting}", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [openhosting]
+
+volumes:
+  mariadb-data:
+  valkey-data:
+  composer-cache:
+
+networks:
+  openhosting:
+    driver: bridge

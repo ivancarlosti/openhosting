@@ -1,0 +1,97 @@
+# Setup
+
+## Requirements
+
+| Item | Minimum |
+| --- | --- |
+| Operating system | Debian 12 (bookworm), Debian 13 (trixie), Ubuntu 22.04 (jammy), Ubuntu 24.04 (noble), Ubuntu 26.04 (resolute) |
+| Architecture | amd64 or arm64 |
+| Memory | 2 GB (4 GB recommended) |
+| Disk | 10 GB free on `/` |
+| Network | Ports 80, 443 (TCP **and** UDP), and the panel port (default 8443) reachable |
+| Virtualisation | Virtual machine or bare metal. Containers are rejected |
+
+OpenHosting manages system services, firewall rules and per-site Linux users, so
+it refuses to install inside Docker, LXC, OpenVZ or systemd-nspawn.
+
+## Install
+
+```bash
+curl -sS https://raw.githubusercontent.com/ivancarlosti/openhosting/main/install.sh -o install.sh
+curl -sS https://raw.githubusercontent.com/ivancarlosti/openhosting/main/install.sh.sha256 -o install.sh.sha256
+sha256sum -c install.sh.sha256
+sudo DB_ENGINE=MARIADB_12.3 bash install.sh
+```
+
+The installer is idempotent: every stage writes a marker into
+`/var/lib/openhosting/state`, and completed stages are skipped on re-run.
+
+### Installer flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--update` | Upgrade an existing installation. Repositories, packages, code, migrations and service reloads only — sites, databases and certificates are untouched |
+| `--dry-run` | Print every system change without applying it |
+| `--verbose` | Log each executed command |
+| `--no-swap` | Do not create `/swapfile` |
+| `--panel-port=PORT` | Panel HTTPS port (default 8443) |
+| `--nginx=auto\|distro\|nginx.org` | Which nginx build to use. `auto` detects `--with-http_v3_module` |
+| `--valkey=auto\|distro\|source` | Install Valkey from the distribution or build it from source |
+
+`DB_ENGINE` must match `^MARIADB_12\.` — `MYSQL_*`, `MARIADB_10.*` and
+`MARIADB_11.*` terminate the installer with an explicit message. There is no
+fallback engine.
+
+## What the installer does
+
+1. Preflight: root, OS/architecture whitelist, container detection, ports
+   80/443/3306/8443, hostname resolution, 10 GB free on `/`.
+2. Repositories: Sury PHP (`php8.2` … `php8.6`), MariaDB 12.3, and nginx.org
+   mainline when the distribution nginx lacks HTTP/3.
+3. Packages: base tooling, MariaDB 12.3, Valkey, nginx, PHP 8.2–8.6 (CLI, FPM,
+   common extensions), Node.js via nvm, Python 3, rclone, UFW, fail2ban.
+4. Panel user `openhosting`, release directory `/opt/openhosting`, secrets in
+   `/etc/openhosting/secrets` (0600), self-signed certificate in
+   `/etc/openhosting/ssl`.
+5. Panel PHP-FPM pool on `/run/php/openhosting.sock`, nginx vhost on the panel
+   port, HTTP/3 catch-all server, sudoers allowlist, UFW rules (including
+   `443/udp`), cron jobs.
+6. Migrations, `nginx -t`, MariaDB connectivity check and an HTTPS probe of the
+   panel, then the URL and next steps.
+
+Logs: `/var/log/openhosting/install.log`.
+
+## Choosing nginx
+
+HTTP/3 requires nginx 1.25 or newer compiled with `--with-http_v3_module`:
+
+| Distribution | Distribution nginx | Result |
+| --- | --- | --- |
+| Debian 13 | 1.26.x with HTTP/3 | distribution nginx kept |
+| Ubuntu 26.04 | 1.28.x with HTTP/3 | distribution nginx kept |
+| Ubuntu 24.04 | 1.24.0 **without** HTTP/3 | nginx.org mainline installed |
+| Ubuntu 22.04 | 1.18 **without** HTTP/3 | nginx.org mainline installed |
+| Debian 12 | 1.22 **without** HTTP/3 | nginx.org mainline installed |
+
+Force a choice with `--nginx=distro` or `--nginx=nginx.org`. The installer
+verifies the module after installation and fails instead of silently shipping a
+vhost that nginx cannot load.
+
+## Upgrading
+
+```bash
+sudo bash install.sh --update
+```
+
+This is safe to run repeatedly. It adds a new release under
+`/opt/openhosting/releases`, applies pending migrations and reloads services.
+
+## Troubleshooting
+
+| Symptom | Action |
+| --- | --- |
+| `Panel returned HTTP 502` | `systemctl status php8.5-fpm`, then `journalctl -u php8.5-fpm -n 100` |
+| `nginx -t` fails after a site change | Check `/var/log/openhosting/panel-error.log`; the panel rolls the vhost back automatically |
+| HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |
+| Installer aborts on port 443 | `ss -ltnp 'sport = :443'` |
+| MariaDB will not start | `journalctl -u mariadb -n 100`; the installer refuses MySQL on purpose |

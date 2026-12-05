@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint install.sh
+        run: docker run --rm -v "$PWD:/mnt" koalaman/shellcheck:stable /mnt/install.sh
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint workflows
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
+
+  bats:
+    name: bats (installer)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run installer tests
+        run: docker run --rm -v "$PWD:/mnt" -w /mnt bats/bats:latest tests/installer
+
+  php:
+    name: php 8.5 (style, static analysis, unit tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build test image
+        run: docker build -t openhosting/app:ci .
+      - name: composer check
+        run: docker run --rm -v "$PWD:/app" openhosting/app:ci composer check

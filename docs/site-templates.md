@@ -1,0 +1,70 @@
+# Site templates and HTTP/3
+
+Templates live in `resources/vhosts/<type>/<flavour>.tpl` and follow the
+CloudPanel placeholder contract, so upstream templates can be dropped in
+without changes.
+
+## Placeholders
+
+| Placeholder | Value |
+| --- | --- |
+| `{{header}}` | JSON header prefilling the site wizard |
+| `{{server_name}}` | Primary domain |
+| `{{root}}` | Document root including the root directory |
+| `{{site_user}}` | Linux user owning the site |
+| `{{php_version}}` | Selected PHP version |
+| `{{php_fpm_port}}` | Port of the site FPM pool |
+| `{{nginx_access_log}}` | Path of the access log |
+| `{{nginx_error_log}}` | Path of the error log |
+| `{{http3}}` | `on` or `off` |
+| `{{alt_svc_header}}` | `Alt-Svc` header or a comment |
+
+The first line of a rendered vhost is a JSON comment:
+
+```
+#{"rootDirectory":"public","phpVersion":"8.6","http3":true}
+```
+
+The panel reads it to prefill the wizard when a vhost is edited by hand.
+
+## HTTP/3 contract
+
+Every template renders HTTP/3 **on** by default:
+
+```nginx
+listen 443 quic;
+listen [::]:443 quic;
+http2 on;
+http3 on;
+add_header Alt-Svc 'h3=":443"; ma=86400' always;
+```
+
+Rules enforced by the renderer, the bats suite and the PHP unit tests:
+
+1. `reuseport` **never** appears in a site vhost. The panel's catch-all server
+   (`/etc/nginx/conf.d/00-openhosting-globals.conf`) is the single owner.
+2. `Alt-Svc` is only advertised once a CA-signed certificate is installed; a
+   self-signed certificate makes HTTP/3 attempts fail in every browser.
+3. HTTP/3 can be disabled per site (`http3: false` in the template variables),
+   which renders `http3 off;` and drops the `Alt-Svc` header.
+
+## Example render
+
+```bash
+sudo ohctl site:render \
+  --domain=example.com \
+  --site-user=example-com \
+  --root=/home/example-com/htdocs/example.com \
+  --php=8.6 \
+  --php-fpm-port=9001
+```
+
+## Adding a template
+
+1. Create `resources/vhosts/<type>/<flavour>.tpl` using only the placeholders
+   above.
+2. Keep `{{http3}}` and `{{alt_svc_header}}` so the HTTP/3 policy stays
+   centralised.
+3. Add a PHPUnit case in `tests/Unit/VhostRendererTest.php` asserting the vhost
+   contains no `reuseport`.
+4. Run `composer check`.
