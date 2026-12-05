@@ -9,7 +9,7 @@
     "ext-mbstring": "*",
     "ext-pdo": "*",
     "ext-pdo_mysql": "*",
-    "symfony/console": "^7.3",
+    "symfony/console": "^8.2",
     "symfony/filesystem": "^7.3",
     "symfony/process": "^7.3",
     "twig/twig": "^3.14"
