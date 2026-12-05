@@ -134,7 +134,9 @@ This is safe to run repeatedly. It adds a new release under
 | HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |
 | Installer aborts on port 443 | `ss -ltnp 'sport = :443'` |
 | MariaDB will not start | `journalctl -u mariadb -n 100`; the installer refuses MySQL on purpose |
-| `fail2ban-client status sshd` reports no jail | `systemctl status fail2ban`, then `journalctl -u fail2ban -n 100`; confirm `dpkg -l python3-systemd` is installed |
+| `fail2ban-client status sshd` reports no jail | `systemctl status fail2ban`, then `journalctl -u fail2ban -n 100`; if the log says the ban action cannot start, install the firewall tool the distribution's `banaction` needs (`command -v nft \|\| command -v iptables`; `apt-get install -y nftables`) and re-run `sudo bash install.sh --update` |
+| `The panel did not answer on https://127.0.0.1:8443/` and `panel-error.log` is empty | Nothing is bound and the vhost was never read. `ss -ltn 'sport = :8443'`, `nginx -T \| grep 8443` and compare `/etc/nginx/sites-enabled` with `/etc/nginx/conf.d`: the nginx.org package includes `conf.d` only. Re-running the installer links the vhost into the directory the installed `nginx.conf` actually includes and fails unless `nginx -T` contains the listener |
+| `'allowipv6' not defined in 'Definition'` from fail2ban | The option only exists as a comment in the package's `fail2ban.conf`; `/etc/fail2ban/fail2ban.local` now sets it. If it still appears, confirm that file exists (`ls -l /etc/fail2ban/fail2ban.local`) and re-run `sudo bash install.sh --update` |
 | `chronyc tracking` says `Leap status: Not synchronised` | Wait for the first poll, then `systemctl status chrony`; check that UDP 123 outbound is allowed |
 
 ## Harmless installer output

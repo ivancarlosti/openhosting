@@ -21,12 +21,16 @@ final class PanelDomainFactory
     {
         $runner ??= new SymfonyCommandRunner();
         $certificates = new CertificateStore($runner);
+        $nginx = new Nginx($runner);
 
         return new PanelDomain(
-            nginx: new Nginx($runner),
+            nginx: $nginx,
             certificates: $certificates,
             acme: new AcmeClient($runner, $certificates),
             renderer: new VhostRenderer(dirname(__DIR__, 2) . '/resources/vhosts'),
+            // nginx.org packages do not include sites-enabled; linking the vhost
+            // into a directory nginx never reads serves nothing.
+            enabledDirectory: $nginx->enabledVhostDirectory(),
         );
     }
 }

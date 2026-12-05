@@ -135,6 +135,7 @@ final class PanelDomain
             certificateType: $certificate === null ? null : ($certificate['trusted'] ? 'letsencrypt' : 'self-signed'),
             issuer: $certificate['issuer'] ?? null,
             notAfter: $certificate['not_after'] ?? null,
+            enabledDirectory: $this->enabledDirectory,
         );
     }
 

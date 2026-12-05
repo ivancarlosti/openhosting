@@ -300,12 +300,140 @@ teardown() {
   [ "$output" = "22" ]
 }
 
-@test "configure_fail2ban validates the jail, restarts the service and checks it" {
-  grep -q 'write_fail2ban_jail' <<<"$(declare -f configure_fail2ban)"
-  grep -q 'fail2ban-client -t' <<<"$(declare -f configure_fail2ban)"
-  grep -q 'systemctl is-active --quiet fail2ban' <<<"$(declare -f configure_fail2ban)"
-  grep -q 'fail2ban-client status sshd' <<<"$(declare -f configure_fail2ban)"
-  grep -q 'mark_done fail2ban' <<<"$(declare -f configure_fail2ban)"
+@test "configure_fail2ban validates the config and proves both jails are live" {
+  body="$(declare -f configure_fail2ban)"
+  grep -q 'ensure_panel_access_log' <<<"$body"
+  grep -q 'write_fail2ban_local' <<<"$body"
+  grep -q 'write_fail2ban_panel_filter' <<<"$body"
+  grep -q 'write_fail2ban_jail' <<<"$body"
+  grep -q 'fail2ban-client -t' <<<"$body"
+  grep -q 'assert_fail2ban_banaction' <<<"$body"
+  grep -q 'wait_for_fail2ban' <<<"$body"
+  grep -q 'for jail in sshd openhosting-panel' <<<"$body"
+  grep -q 'mark_done fail2ban' <<<"$body"
+  # On Ubuntu fail2ban ships only a SysV script, so "systemctl is-active"
+  # reports "active" even after the daemon shut itself down.
+  ! grep -q 'systemctl is-active' <<<"$body"
+}
+
+@test "configure_fail2ban fails when a jail is not active" {
+  ensure_panel_access_log() { :; }
+  write_fail2ban_local() { :; }
+  write_fail2ban_panel_filter() { :; }
+  write_fail2ban_jail() { :; }
+  assert_fail2ban_banaction() { :; }
+  wait_for_fail2ban() { return 0; }
+  oh_run() { :; }
+  log_fail2ban_failure() { printf 'DIAGNOSTICS\n'; }
+  fail2ban-client() {
+    case "$1" in
+      -t) return 0 ;;
+      status) [[ "$2" == "sshd" ]] && return 1; return 0 ;;
+    esac
+  }
+  run configure_fail2ban
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"'sshd' jail is not active"* ]]
+  [[ "$output" == *"DIAGNOSTICS"* ]]
+}
+
+@test "configure_fail2ban reports both jails on the happy path" {
+  ensure_panel_access_log() { :; }
+  write_fail2ban_local() { :; }
+  write_fail2ban_panel_filter() { :; }
+  write_fail2ban_jail() { :; }
+  assert_fail2ban_banaction() { :; }
+  wait_for_fail2ban() { return 0; }
+  oh_run() { :; }
+  fail2ban-client() { return 0; }
+  run configure_fail2ban
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"fail2ban protects sshd"* ]]
+  # The summary names the ports the dashboard jail covers.
+  [[ "$output" == *"80,443,8443"* ]]
+}
+
+@test "configure_fail2ban gives up when the daemon never answers ping" {
+  ensure_panel_access_log() { :; }
+  write_fail2ban_local() { :; }
+  write_fail2ban_panel_filter() { :; }
+  write_fail2ban_jail() { :; }
+  assert_fail2ban_banaction() { :; }
+  wait_for_fail2ban() { return 1; }
+  oh_run() { :; }
+  log_fail2ban_failure() { printf 'DIAGNOSTICS\n'; }
+  fail2ban-client() { return 0; }
+  run configure_fail2ban
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"does not answer 'fail2ban-client ping'"* ]]
+}
+
+@test "wait_for_fail2ban polls the daemon instead of trusting the init script" {
+  fail2ban-client() { [[ "$1" == "ping" ]]; }
+  run wait_for_fail2ban
+  [ "$status" -eq 0 ]
+
+  fail2ban-client() { return 1; }
+  sleep() { :; }
+  run wait_for_fail2ban
+  [ "$status" -ne 0 ]
+}
+
+@test "fail2ban_banaction reads the default action from jail.conf" {
+  conf="${BATS_TEST_TMPDIR}/jail.conf"
+  printf '%s\n' '[DEFAULT]' '#banaction = iptables-multiport' 'banaction = nftables-multiport' >"$conf"
+  run fail2ban_banaction "$conf"
+  [ "$output" = "nftables-multiport" ]
+
+  printf '%s\n' '[DEFAULT]' 'banaction = iptables-multiport' >"$conf"
+  run fail2ban_banaction "$conf"
+  [ "$output" = "iptables-multiport" ]
+}
+
+@test "fail2ban_ban_tool maps the ban action to the binary it needs" {
+  conf="${BATS_TEST_TMPDIR}/nft.conf"
+  printf '%s\n' 'banaction = nftables-multiport' >"$conf"
+  run fail2ban_ban_tool "$conf"
+  [ "$output" = "nft" ]
+
+  printf '%s\n' 'banaction = iptables-multiport' >"$conf"
+  run fail2ban_ban_tool "$conf"
+  [ "$output" = "iptables" ]
+
+  : >"$conf"
+  run fail2ban_ban_tool "$conf"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "assert_fail2ban_banaction dies with the apt command when nft is missing" {
+  export OH_DRY_RUN=0
+  fail2ban_banaction() { printf 'nftables-multiport\n'; }
+  command() { return 1; }
+  run assert_fail2ban_banaction
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"apt-get install -y nft"* ]]
+}
+
+@test "assert_fail2ban_banaction accepts an installed firewall tool" {
+  fail2ban_banaction() { printf 'nftables-multiport\n'; }
+  command() { return 0; }
+  ok() { printf 'OK: %s\n' "$*"; }
+  run assert_fail2ban_banaction
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"bans with nft"* ]]
+}
+
+@test "install_base_packages installs what fail2ban only Recommends" {
+  export OH_DRY_RUN=1
+  oh_run() { printf '%s\n' "$*"; }
+  run install_base_packages
+  [ "$status" -eq 0 ]
+  # --no-install-recommends drops these, and without a firewall tool the jails
+  # cannot start.
+  [[ "$output" == *"nftables"* ]]
+  [[ "$output" == *"iptables"* ]]
+  [[ "$output" == *"python3-pyinotify"* ]]
 }
 
 @test "install and update both configure fail2ban" {
@@ -427,3 +555,181 @@ teardown() {
   grep -q 'systemctl enable nginx' <<<"$body"
   grep -q 'reload_or_start nginx' <<<"$body"
 }
+
+@test "nginx_enabled_dir follows the include nginx.conf actually has" {
+  conf="${BATS_TEST_TMPDIR}/nginx.conf"
+  # Debian and Ubuntu include both directories.
+  printf '%s\n' 'include /etc/nginx/conf.d/*.conf;' 'include /etc/nginx/sites-enabled/*;' >"$conf"
+  run nginx_enabled_dir "$conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "/etc/nginx/sites-enabled" ]
+
+  # nginx.org ships conf.d only: a vhost linked into sites-enabled is never read.
+  printf '%s\n' 'include /etc/nginx/conf.d/*.conf;' >"$conf"
+  run nginx_enabled_dir "$conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "/etc/nginx/conf.d" ]
+}
+
+@test "nginx_enabled_dir ignores a commented-out include and missing files" {
+  conf="${BATS_TEST_TMPDIR}/commented.conf"
+  printf '%s\n' '# include /etc/nginx/sites-enabled/*;' 'include /etc/nginx/conf.d/*.conf;' >"$conf"
+  run nginx_conf_includes_sites_enabled "$conf"
+  [ "$status" -ne 0 ]
+
+  run nginx_enabled_dir "${BATS_TEST_TMPDIR}/missing.conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "/etc/nginx/conf.d" ]
+}
+
+@test "configure_nginx proves the panel vhost is part of the loaded configuration" {
+  body="$(declare -f configure_nginx)"
+  grep -q 'nginx_enabled_dir' <<<"$body"
+  grep -q 'nginx -t' <<<"$body"
+  grep -q 'nginx -T' <<<"$body"
+  grep -q 'listen ${OH_PANEL_PORT} ssl;' <<<"$body"
+  grep -q 'reload_or_start nginx' <<<"$body"
+  # The link target must be the detected directory, never a hard-coded one.
+  ! grep -q 'ln -sfn /etc/nginx/sites-available/openhosting.conf /etc/nginx/sites-enabled' <<<"$body"
+}
+
+@test "fail2ban.local defines allowipv6 instead of patching the package file" {
+  write_file() { cat; }
+  output="$(write_fail2ban_local)"
+  [[ "$output" == *"[DEFAULT]"* ]]
+  [[ "$output" == *"allowipv6 = auto"* ]]
+}
+
+@test "the dashboard filter counts rejected POSTs and nothing else" {
+  write_file() { cat; }
+  output="$(write_fail2ban_panel_filter)"
+  [[ "$output" == *"[Definition]"* ]]
+  regex="$(sed -n 's/^failregex = //p' <<<"$output")"
+  [[ "$regex" == *'^<HOST> - \S+ \[[^\]]*\] "POST [^"]* HTTP/[0-9.]+" (?:401|403|429)'* ]]
+  [[ "$output" == *"ignoreregex ="* ]]
+
+  # A rejected login and the panel's rate limiter match; a scan does not.
+  sample_log="${BATS_TEST_TMPDIR}/panel-access.log"
+  printf '%s\n' \
+    '203.0.113.9 - - [05/Dec/2026:10:00:00 +0000] "POST /login HTTP/2.0" 401 512 "-" "curl/8"' \
+    '203.0.113.9 - - [05/Dec/2026:10:00:01 +0000] "POST /login HTTP/2.0" 429 128 "-" "curl/8"' \
+    '198.51.100.7 - - [05/Dec/2026:10:00:02 +0000] "GET /wp-login.php HTTP/1.1" 404 153 "-" "sqlmap"' \
+    >"$sample_log"
+  # grep -E cannot replay the filter verbatim: it has no non-capturing groups,
+  # no <HOST> placeholder and no backslash-escaped ] inside a bracket
+  # expression, so translate those three before matching.
+  sample_regex="$(sed \
+    -e 's/\[\^\\\]\]\*/[^]]*/' \
+    -e 's/(?:/(/' \
+    -e 's/<HOST>/[0-9.]+/' <<<"$regex")"
+  run grep -cE "$sample_regex" "$sample_log"
+  [ "$output" = "2" ]
+}
+
+@test "the dashboard jail covers both entry points with the nginx access log" {
+  write_file() { cat; }
+  sshd_port() { printf '22\n'; }
+  OH_PANEL_PORT=8443
+  output="$(write_fail2ban_jail)"
+  [[ "$output" == *"[openhosting-panel]"* ]]
+  [[ "$output" == *"filter = openhosting-panel"* ]]
+  [[ "$output" == *"logpath = /var/log/openhosting/panel-access.log"* ]]
+  # A file log cannot inherit the journald backend from [DEFAULT].
+  [[ "$output" == *$'[openhosting-panel]\nenabled = true\nbackend = auto'* ]]
+  [[ "$output" == *"maxretry = 10"* ]]
+  [[ "$output" == *"port = 80,443,8443"* ]]
+  # The sshd jail keeps the journald backend.
+  [[ "$output" == *$'[DEFAULT]\nbackend = systemd'* ]]
+}
+
+@test "panel_jail_ports deduplicates the panel port when it is 443" {
+  OH_PANEL_PORT=443
+  run panel_jail_ports
+  [ "$status" -eq 0 ]
+  [ "$output" = "80,443" ]
+}
+
+
+@test "ensure_panel_access_log creates the file a missing logpath would kill fail2ban for" {
+  OH_LOG_DIR="${BATS_TEST_TMPDIR}/logs"
+  run ensure_panel_access_log
+  [ "$status" -eq 0 ]
+  [ -f "${OH_LOG_DIR}/panel-access.log" ]
+  [ "$(stat -c '%a' "${OH_LOG_DIR}/panel-access.log")" = "640" ]
+}
+
+@test "configure_logrotate rotates the panel logs and signals nginx" {
+  write_file() { cat; }
+  output="$(configure_logrotate)"
+  [[ "$output" == *"/var/log/openhosting/panel-access.log /var/log/openhosting/panel-error.log {"* ]]
+  [[ "$output" == *"rotate 8"* ]]
+  [[ "$output" == *"kill -USR1"* ]]
+  # copytruncate would leave a NUL-padded file for the jail to read.
+  [[ "$output" != *"copytruncate"* ]]
+  [[ "$output" != *"install.log"* ]]
+}
+
+@test "install and update both rotate the panel logs" {
+  grep -q 'configure_logrotate' <<<"$(declare -f run_install)"
+  grep -q 'configure_logrotate' <<<"$(declare -f run_update)"
+}
+
+@test "verify_installation retries the panel probe and reports diagnostics" {
+  body="$(declare -f verify_installation)"
+  grep -q 'panel_http_code' <<<"$body"
+  grep -q 'describe_panel_endpoint' <<<"$body"
+  ! grep -q 'curl -sk -o /dev/null' <<<"$body"
+}
+
+@test "verify_installation succeeds once the panel starts answering" {
+  nginx() { return 0; }
+  mariadb() { return 0; }
+  mariadb_root_cnf() { printf '/dev/null\n'; }
+  assert_panel_db_connectivity() { :; }
+  systemctl() { return 0; }
+  sleep() { :; }
+  nginx_has_http3() { return 0; }
+  nginx_version() { printf '1.29.0\n'; }
+  assert_time_sync() { :; }
+  ok() { printf 'OK: %s\n' "$*"; }
+  panel_http_code() {
+    count=0
+    [[ -f "${BATS_TEST_TMPDIR}/probes" ]] && count="$(cat "${BATS_TEST_TMPDIR}/probes")"
+    count=$((count + 1))
+    printf '%s\n' "$count" >"${BATS_TEST_TMPDIR}/probes"
+    if [ "$count" -ge 3 ]; then printf '302\n'; else printf '000\n'; fi
+  }
+  run verify_installation
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"HTTP 302"* ]]
+  # It stopped as soon as nginx answered instead of burning all ten attempts.
+  [ "$(cat "${BATS_TEST_TMPDIR}/probes")" = "3" ]
+}
+
+@test "verify_installation explains a panel that never answers" {
+  nginx() { return 0; }
+  mariadb() { return 0; }
+  mariadb_root_cnf() { printf '/dev/null\n'; }
+  assert_panel_db_connectivity() { :; }
+  systemctl() { return 0; }
+  sleep() { :; }
+  panel_http_code() { printf '000\n'; }
+  describe_panel_endpoint() { printf 'DIAGNOSTICS\n'; }
+  run verify_installation
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"DIAGNOSTICS"* ]]
+  [[ "$output" == *"did not answer on https://127.0.0.1:8443/"* ]]
+}
+
+@test "describe_panel_endpoint names the enabled directory when the vhost is missing" {
+  nginx_enabled_dir() { printf '/etc/nginx/conf.d\n'; }
+  nginx() { printf '%s\n' 'configuration file /etc/nginx/nginx.conf:' 'include /etc/nginx/conf.d/*.conf;'; }
+  ss() { printf '%s\n' 'State Recv-Q Send-Q Local Address:Port Peer Address:Port'; }
+  log() { printf '%s\n' "$*"; }
+  OH_LOG_DIR="${BATS_TEST_TMPDIR}/logs"
+  run describe_panel_endpoint
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"State Recv-Q"* ]]
+  [[ "$output" == *"not part of the configuration nginx loaded (enabled directory: /etc/nginx/conf.d)"* ]]
+}
+

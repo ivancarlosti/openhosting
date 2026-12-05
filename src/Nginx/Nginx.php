@@ -19,10 +19,43 @@ use OpenHosting\System\SymfonyCommandRunner;
  */
 final class Nginx
 {
+    /** Directory the Debian and Ubuntu packages include from sites-enabled. */
+    public const SITES_ENABLED_DIRECTORY = '/etc/nginx/sites-enabled';
+
+    /** Directory every supported packaging includes; the safe fallback. */
+    public const CONF_D_DIRECTORY = '/etc/nginx/conf.d';
+
     public function __construct(
         private readonly CommandRunner $runner = new SymfonyCommandRunner(),
         private readonly string $binary = '/usr/sbin/nginx',
+        private readonly string $configurationFile = '/etc/nginx/nginx.conf',
     ) {
+    }
+
+    /**
+     * Directory the installed nginx reads vhosts from.
+     *
+     * nginx.org packages ship a nginx.conf with "include /etc/nginx/conf.d/*.conf"
+     * and nothing else, while the Debian and Ubuntu packages also include
+     * sites-enabled/*. A vhost written to a directory nginx never includes is
+     * accepted by "nginx -t" - the file itself is valid - and then serves
+     * nothing, so the directory has to be read from the configuration instead of
+     * assumed. conf.d is the answer when the file cannot be read: every
+     * supported packaging includes it.
+     */
+    public function enabledVhostDirectory(): string
+    {
+        $configuration = @file_get_contents($this->configurationFile);
+
+        if ($configuration === false) {
+            return self::CONF_D_DIRECTORY;
+        }
+
+        if (preg_match('#^\s*include\s+[^;]*sites-enabled/#m', $configuration) === 1) {
+            return self::SITES_ENABLED_DIRECTORY;
+        }
+
+        return self::CONF_D_DIRECTORY;
     }
 
     public function isInstalled(): bool

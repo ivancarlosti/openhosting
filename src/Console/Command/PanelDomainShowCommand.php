@@ -52,6 +52,7 @@ final class PanelDomainShowCommand extends Command
                 ['ACME e-mail', $config?->get('acme.email') ?? '-'],
                 ['Dashboard URL', $status->url()],
                 ['Vhost file', $status->vhostPresent ? $status->vhostPath : 'missing'],
+                ['Enabled via', $status->enabledDirectory],
                 ['Enabled', $status->vhostEnabled ? 'yes' : 'no'],
                 ['Loaded by nginx', $status->loaded ? 'yes' : 'no'],
                 ['Certificate', $status->certificateType ?? 'missing'],

@@ -46,10 +46,35 @@ Ports: MariaDB `13306`, Valkey `16379`.
   backend and the thresholds, contains **no** `journalmatch` directive (the
   filter default is an OR and must not be narrowed) and no unsubstituted
   `%(…)s`; `port` follows `sshd -T` and `sshd_port` falls back to `22`
-- `configure_fail2ban` validates with `fail2ban-client -t`, restarts the service,
-  checks `fail2ban-client status sshd` and is wired into both `run_install` and
-  `run_update`
-- `python3-systemd` is part of the base packages and chrony is enabled
+- the dashboard jail (`[openhosting-panel]`) reads
+  `panel-access.log`, pins `backend = auto` (a file log must not inherit the
+  journald backend), keeps `maxretry = 10` and deduplicates `port` (`443` does
+  not appear twice when the panel runs on 443); `fail2ban.local` defines
+  `allowipv6 = auto`; the filter's `failregex` matches `POST` + `401`/`429` and
+  not a `GET` scan
+- `configure_fail2ban` creates the access log first, validates with
+  `fail2ban-client -t`, waits for `fail2ban-client ping`, requires **both**
+  `fail2ban-client status sshd` and `status openhosting-panel` (it fails, with
+  the daemon's journal and `/var/log/fail2ban.log`, instead of warning) and is
+  wired into both `run_install` and `run_update`
+- `fail2ban_banaction`/`fail2ban_ban_tool` read `banaction` from `jail.conf` and
+  `assert_fail2ban_banaction` dies with the exact `apt-get install -y nft`
+  command when the binary is missing
+- `nginx_enabled_dir` returns `sites-enabled` for the Debian/Ubuntu
+  `nginx.conf` and `conf.d` for the nginx.org one (and for a commented-out
+  include or an unreadable file); `configure_nginx` links the vhost into the
+  detected directory and fails when `nginx -T` has no
+  `listen <port> ssl;`
+- `verify_installation` retries the HTTPS probe before failing, stops as soon as
+  nginx answers, and calls `describe_panel_endpoint` (`ss`, `nginx -T`, the
+  enabled directory, the log tail) when it never does
+- `configure_logrotate` rotates only `panel-access.log`/`panel-error.log`, keeps
+  8 weeks and signals nginx with `kill -USR1` instead of `copytruncate`
+- `ensure_panel_access_log` creates the file `root:adm 0640` that a missing
+  `logpath` would kill fail2ban for
+- `python3-systemd`, `python3-pyinotify`, `nftables` and `iptables` are part of
+  the base packages (fail2ban only *Recommends* the last three) and chrony is
+  enabled
 - `assert_time_sync` warns (without failing) on a missing `chronyc` and on a
   clock that is not synchronised
 - `reload_or_start` reloads a running unit, starts a stopped one (the
@@ -105,10 +130,21 @@ curl -kI https://127.0.0.1:8443/
 
 ```bash
 sudo fail2ban-client -t                     # expect: configuration test is successful
-sudo cat /etc/fail2ban/jail.local           # backend = systemd, [sshd] enabled
+sudo cat /etc/fail2ban/jail.local           # backend = systemd, [sshd] + [openhosting-panel]
+sudo cat /etc/fail2ban/fail2ban.local       # allowipv6 = auto: no "not defined" warning
 sudo fail2ban-client status sshd            # jail active, backend/journald
+sudo fail2ban-client status openhosting-panel  # jail active, logpath panel-access.log
 sudo python3 -c 'import systemd.journal'    # journald backend available
+command -v nft || command -v iptables       # the ban action needs one of them
 sudo chronyc tracking | grep 'Leap status'  # expect: Normal
+```
+
+Replaying the panel filter against the live log needs no attacker:
+
+```bash
+sudo fail2ban-regex /var/log/openhosting/panel-access.log \
+  /etc/fail2ban/filter.d/openhosting-panel.conf   # expect: Lines: N, matched: N (or 0)
+sudo fail2ban-client get openhosting-panel banned # expect: empty list on a clean host
 ```
 
 Prove the jail actually bans, from a **second** host (never ban yourself):

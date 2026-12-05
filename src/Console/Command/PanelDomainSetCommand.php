@@ -110,7 +110,8 @@ final class PanelDomainSetCommand extends Command
         $io->table(['Setting', 'Value'], [
             ['Dashboard URL', $status->url()],
             ['Vhost', $status->vhostPath],
-            ['Loaded by nginx', $status->loaded ? 'yes' : 'no - check nginx.conf includes sites-enabled/*.conf'],
+            ['Enabled via', $status->enabledDirectory],
+            ['Loaded by nginx', $status->loaded ? 'yes' : sprintf('no - nginx.conf does not include %s/*.conf', $status->enabledDirectory)],
             ['Certificate', $status->certificateType ?? 'missing'],
             ['Issuer', $status->issuer ?? '-'],
             ['Expires', $status->notAfter ?? '-'],

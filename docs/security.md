@@ -106,9 +106,64 @@ persist changes by editing its own configuration.
   ban action is left at the distribution default (`nftables` on Ubuntu,
   `iptables-multiport` on Debian), so fail2ban inserts its own table and never
   depends on UFW being queried.
-- The installer validates the jail with `fail2ban-client -t`, enables and
-  restarts the service, fails the run when the daemon is not active, and warns
-  when `fail2ban-client status sshd` does not report the jail.
+- The dashboard has its own jail, because the panel is reachable both on
+  `:8443` and, after `ohctl panel:domain:set`, on its custom domain. Both vhosts
+  write the same `/var/log/openhosting/panel-access.log`, so one file-based jail
+  covers both entry points:
+
+  ```ini
+  [openhosting-panel]
+  enabled = true
+  backend = auto
+  filter = openhosting-panel
+  logpath = /var/log/openhosting/panel-access.log
+  port = 80,443,8443
+  maxretry = 10
+  findtime = 10m
+  ```
+
+  `backend = auto` (with `python3-pyinotify` installed it uses inotify) is set
+  explicitly because `[DEFAULT]` pins `systemd`, which would make fail2ban read
+  the journal instead of the access log. The filter
+  (`/etc/fail2ban/filter.d/openhosting-panel.conf`) needs no knowledge of the
+  panel's routes:
+
+  ```ini
+  [Definition]
+  failregex = ^<HOST> - \S+ \[[^\]]*\] "POST [^"]* HTTP/[0-9.]+" (?:401|403|429)
+  ```
+
+  A `POST` answered with 401 is a rejected login, 403 a rejected authorisation
+  and 429 the panel's own rate limiter; `GET`/`HEAD` scanning noise never counts.
+  `bantime` and `ignoreip` are inherited from `[DEFAULT]`, so the loopback stays
+  exempt — the installer's own `curl` probe cannot ban the host. The log is
+  created `root:adm 0640` before fail2ban restarts, because a jail whose
+  `logpath` is missing takes the whole daemon down. It is rotated by
+  `/etc/logrotate.d/openhosting` (weekly, 8 kept) with `kill -USR1 nginx` rather
+  than `copytruncate`: nginx keeps writing at the old offset under
+  `copytruncate`, which would leave a NUL-padded file for the jail to parse.
+- If the dashboard is reached through a CDN or a reverse proxy, nginx records
+  the **proxy** as `$remote_addr` and the jail would ban it. Add the proxy
+  addresses to `ignoreip` (or move the filter to `X-Forwarded-For`) before
+  enabling the domain.
+- `allowipv6` is not defined in the shipped `fail2ban.conf` (it only appears
+  there as a comment), which is why the daemon warns
+  `'allowipv6' not defined in 'Definition'`. The installer writes
+  `/etc/fail2ban/fail2ban.local` with `[DEFAULT] allowipv6 = auto` instead of
+  editing a package conffile, so the setting survives upgrades.
+- fail2ban's packaging makes the firewall tool a *Recommends*
+  (`nftables | iptables`) as well, so `--no-install-recommends` used to leave the
+  host without one: the ban action could not start, the jails failed to load and
+  the daemon shut itself down while Ubuntu's SysV unit still reported `active`.
+  The installer now installs `nftables`, `iptables` and `python3-pyinotify`
+  explicitly and checks the configured `banaction` in `jail.conf` before
+  restarting, naming the exact `apt-get install` command when the binary is
+  missing.
+- Verification is honest about what fail2ban does: the installer waits for
+  `fail2ban-client ping` (not `systemctl is-active`, which lies on Ubuntu) and
+  **fails** the run when `fail2ban-client status sshd` or
+  `status openhosting-panel` does not report a jail, after dumping
+  `systemctl status fail2ban`, the journal and `/var/log/fail2ban.log`.
 - chrony is enabled with `systemctl enable --now` and the clock is checked
   (`chronyc tracking`, `Leap status: Normal`) at the end of the install; a wrong
   clock would break TLS validation, ACME and the cron schedule.

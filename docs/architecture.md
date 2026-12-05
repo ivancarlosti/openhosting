@@ -34,8 +34,8 @@ application never runs as root; every privileged action goes through `ohctl`.
 /etc/nginx/
   conf.d/00-openhosting-globals.conf
   sites-available/openhosting.conf
-  sites-enabled/00-openhosting.conf
-  sites-enabled/<domain>.conf
+  <enabled-dir>/00-openhosting.conf
+  <enabled-dir>/<domain>.conf
 /home/<site-user>/
   htdocs/<domain>/
   logs/<domain>.access.log, <domain>.error.log
@@ -67,6 +67,20 @@ suite and the PHP unit tests both assert this invariant.
 `Alt-Svc` is only advertised once a trusted certificate exists: browsers ignore
 HTTP/3 for hosts with certificate errors, so advertising it earlier produces
 noise in every log.
+
+## Where nginx reads vhosts from
+
+`install.sh` and `Nginx::enabledVhostDirectory()` parse `/etc/nginx/nginx.conf`
+instead of assuming `/etc/nginx/sites-enabled`: the Debian and Ubuntu packages
+include both `conf.d/*.conf` and `sites-enabled/*`, while the nginx.org mainline
+package (the default on Debian 12 and Ubuntu 22.04/24.04, where a distro nginx
+has no HTTP/3) includes **only** `conf.d/*.conf`. A vhost linked into a directory
+nginx never includes is still valid, so `nginx -t` passes, nginx reports healthy
+and nothing is bound to the port — the panel then looks down while its
+`error_log` stays empty because nginx never opened it. The enabled directory is
+therefore detected (`<enabled-dir>` above is `sites-enabled` or `conf.d`), a
+stale link in the other directory is removed, and the installer fails unless
+`nginx -T` contains `listen <panel-port> ssl;`.
 
 ## Dashboard domain
 

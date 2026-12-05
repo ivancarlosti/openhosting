@@ -521,12 +521,17 @@ bootstrap_dependencies() {
 # ---------------------------------------------------------------------------
 
 install_base_packages() {
-  # python3-systemd is what lets fail2ban read the journal: the package only
-  # Recommends python3-pyinotify, which --no-install-recommends drops, and
-  # without either backend fail2ban silently falls back to polling log files
-  # that this installation never writes (no rsyslog).
+  # fail2ban declares python3-systemd (the journald backend) as a hard
+  # dependency but only *Recommends* everything else it needs at run time:
+  # "nftables | iptables" for the ban action and "python3-pyinotify" for
+  # efficient log monitoring. --no-install-recommends drops those, and without a
+  # firewall tool the default ban action cannot start, the jail fails to load
+  # and fail2ban shuts itself down - on Ubuntu its SysV unit still reports
+  # "active" in that state, so nothing surfaces the failure. They are therefore
+  # installed explicitly.
   local -a packages=(
-    curl wget sudo cron nano fail2ban python3-systemd putty-tools gnupg
+    curl wget sudo cron nano fail2ban python3-systemd python3-pyinotify
+    nftables iptables putty-tools gnupg
     ca-certificates lsb-release unzip chrony locales-all ufw rclone git acl
     rsync openssl iproute2 logrotate certbot
   )
@@ -1213,16 +1218,48 @@ write_panel_vhost() {
     | write_file /etc/nginx/sites-available/openhosting.conf 0644
 }
 
+# nginx.org packages ship /etc/nginx/nginx.conf with only
+# "include /etc/nginx/conf.d/*.conf"; the Debian and Ubuntu packages add
+# "include /etc/nginx/sites-enabled/*" (and include conf.d as well). A vhost
+# written to a directory nginx never includes passes "nginx -t" - the file is
+# valid - and then serves nothing, which is how a host ended up with a healthy
+# nginx and no listener on the panel port.
+nginx_conf_includes_sites_enabled() {
+  local conf="${1:-/etc/nginx/nginx.conf}"
+  [[ -r "$conf" ]] || return 1
+  grep -Eq '^[[:space:]]*include[[:space:]]+[^;]*sites-enabled/' "$conf"
+}
+
+# The directory the installed nginx actually reads. conf.d is the safe answer
+# when the configuration cannot be read: every supported packaging includes it.
+nginx_enabled_dir() {
+  if nginx_conf_includes_sites_enabled "${1:-}"; then
+    printf '/etc/nginx/sites-enabled\n'
+  else
+    printf '/etc/nginx/conf.d\n'
+  fi
+}
+
 configure_nginx() {
+  local enabled_dir stale_dir loaded
   step "Configuring nginx (HTTP/3 enabled)"
   if is_dry_run; then
-    log "DRY-RUN: write nginx globals and the panel vhost, then nginx -t"
+    log "DRY-RUN: write nginx globals and the panel vhost, link it into the directory nginx includes, then nginx -t and reload"
     return 0
   fi
   write_nginx_globals
   write_panel_vhost
-  install -d -m 0755 /etc/nginx/sites-enabled
-  ln -sfn /etc/nginx/sites-available/openhosting.conf /etc/nginx/sites-enabled/00-openhosting.conf
+  enabled_dir="$(nginx_enabled_dir)"
+  if [[ "$enabled_dir" == "/etc/nginx/sites-enabled" ]]; then
+    stale_dir="/etc/nginx/conf.d/00-openhosting.conf"
+  else
+    stale_dir="/etc/nginx/sites-enabled/00-openhosting.conf"
+  fi
+  install -d -m 0755 "$enabled_dir"
+  # A previous install, or a switch between the distribution and the nginx.org
+  # package, can leave the vhost in the directory this nginx does not read.
+  rm -f "$stale_dir"
+  ln -sfn /etc/nginx/sites-available/openhosting.conf "${enabled_dir}/00-openhosting.conf"
   if [[ -L /etc/nginx/sites-enabled/default ]]; then
     info "Disabling the distribution default site (it owns default_server on port 80)"
     rm -f /etc/nginx/sites-enabled/default
@@ -1230,6 +1267,14 @@ configure_nginx() {
   nginx -t
   oh_run systemctl enable nginx
   reload_or_start nginx
+  # "nginx -t" only proves the syntax; this proves the vhost is loaded. Without
+  # it the install finished with no listener on the panel port and the failure
+  # only showed up at the very end, pointing at an empty log file.
+  loaded="$(nginx -T 2>/dev/null || true)"
+  if ! grep -qF "listen ${OH_PANEL_PORT} ssl;" <<<"$loaded"; then
+    die "nginx reloaded without a listener on ${OH_PANEL_PORT}: ${enabled_dir}/00-openhosting.conf is not part of the configuration nginx loaded. Check that /etc/nginx/nginx.conf includes ${enabled_dir}/*.conf."
+  fi
+  ok "Panel vhost loaded by nginx (${enabled_dir}/00-openhosting.conf, port ${OH_PANEL_PORT})"
   mark_done nginx-config
 }
 
@@ -1278,16 +1323,65 @@ configure_firewall() {
   ok "UFW enabled (ssh/${ssh_port}, 80, 443, 443/udp, ${OH_PANEL_PORT})"
 }
 
+# fail2ban 1.0.x ships "allowipv6" only as a comment in fail2ban.conf, so the
+# daemon logs "allowipv6 not defined in Definition" on every start and on every
+# "fail2ban-client -t". fail2ban.local is the documented override file and is
+# never touched by a package upgrade, unlike fail2ban.conf.
+write_fail2ban_local() {
+  printf '%s\n' \
+    '# Managed by OpenHosting: global fail2ban settings.' \
+    '# "allowipv6" is only a comment in the shipped fail2ban.conf, which is why' \
+    '# the daemon warns that it is "not defined in Definition". Defining it here' \
+    '# makes the IPv6 policy explicit instead of leaving it to the internal' \
+    '# default ("auto": ban IPv6 only when IPv6 is available).' \
+    '[DEFAULT]' \
+    'allowipv6 = auto' \
+    | write_file /etc/fail2ban/fail2ban.local 0644
+}
+
+# The dashboard is a single application served from two vhosts - the panel port
+# and the optional custom domain - and both write the same nginx access log. The
+# panel source is not part of this repository, so the filter deliberately does
+# not match a route: a POST that ends in 401 is a rejected login, 403 a rejected
+# authorisation and 429 the panel's own rate limiter. GET/HEAD scans and asset
+# probes are never counted.
+write_fail2ban_panel_filter() {
+  printf '%s\n' \
+    '# Managed by OpenHosting: brute force against the dashboard.' \
+    '[Definition]' \
+    'failregex = ^<HOST> - \S+ \[[^\]]*\] "POST [^"]* HTTP/[0-9.]+" (?:401|403|429) ' \
+    'ignoreregex =' \
+    | write_file /etc/fail2ban/filter.d/openhosting-panel.conf 0644
+}
+
+# The dashboard listens on its own port and, after `ohctl panel:domain:set`, on
+# 443 as well; 80 carries the ACME challenge and the redirect to it.
+panel_jail_ports() {
+  printf '%s\n' 80 443 "$OH_PANEL_PORT" | awk '!seen[$0]++' | paste -sd, -
+}
+
+# A jail whose logpath does not exist aborts the whole daemon on start, so the
+# file the panel vhost writes must exist before fail2ban is restarted.
+ensure_panel_access_log() {
+  local file="${OH_LOG_DIR}/panel-access.log"
+  install -d -m 0750 "$OH_LOG_DIR"
+  [[ -f "$file" ]] || : >"$file"
+  chmod 0640 "$file"
+  # adm is the group Debian and Ubuntu use for readable system logs; nginx
+  # writes the file as root, the group only matters for operators.
+  chown root:adm "$file" 2>/dev/null || true
+}
+
 write_fail2ban_jail() {
   local ssh_port
   ssh_port="$(sshd_port)"
   printf '%s\n' \
-    '# Managed by OpenHosting: protects the host from SSH brute force.' \
+    '# Managed by OpenHosting: protects the host from SSH and dashboard brute force.' \
     '# The journald backend is set explicitly on purpose. fail2ban only' \
     '# Recommends python3-pyinotify (dropped by --no-install-recommends), so' \
-    '# "backend = auto" falls back to polling /var/log/auth.log, which this' \
-    '# installation never writes (no rsyslog) - the jail would be skipped' \
-    '# while the host still looks protected.' \
+    '# "backend = auto" would fall back to polling /var/log/auth.log, which this' \
+    '# installation never writes (no rsyslog) - the jail would be skipped while' \
+    '# the host still looks protected.' \
     '[DEFAULT]' \
     'backend = systemd' \
     'bantime = 1h' \
@@ -1301,27 +1395,141 @@ write_fail2ban_jail() {
     '[sshd]' \
     'enabled = true' \
     "port = ${ssh_port}" \
+    '' \
+    '# The dashboard jail reads an nginx access log, not the journal, so it must' \
+    '# override the journald backend from [DEFAULT].' \
+    '[openhosting-panel]' \
+    'enabled = true' \
+    'backend = auto' \
+    'filter = openhosting-panel' \
+    "logpath = ${OH_LOG_DIR}/panel-access.log" \
+    "port = $(panel_jail_ports)" \
+    'maxretry = 10' \
+    'findtime = 10m' \
     | write_file /etc/fail2ban/jail.local 0644
 }
 
-configure_fail2ban() {
-  step "Configuring fail2ban (sshd jail on the journald backend)"
-  if is_dry_run; then
-    log "DRY-RUN: write /etc/fail2ban/jail.local, run fail2ban-client -t, restart fail2ban and check fail2ban-client status sshd"
+# The distribution default ban action needs a firewall tool, and fail2ban only
+# Recommends one. Without it the jail cannot start and the daemon shuts down
+# right after the restart, which used to look like a successful install.
+fail2ban_banaction() {
+  local conf="${1:-/etc/fail2ban/jail.conf}"
+  [[ -r "$conf" ]] || return 0
+  sed -n 's/^[[:space:]]*banaction[[:space:]]*=[[:space:]]*//p' "$conf" | head -n 1
+}
+
+fail2ban_ban_tool() {
+  local action
+  action="$(fail2ban_banaction "${1:-}")"
+  case "$action" in
+    *nftables*) printf 'nft\n' ;;
+    '')         printf '\n' ;;
+    *)          printf 'iptables\n' ;;
+  esac
+}
+
+assert_fail2ban_banaction() {
+  local action tool
+  action="$(fail2ban_banaction)"
+  tool="$(fail2ban_ban_tool)"
+  if [[ -z "$tool" ]]; then
+    info "fail2ban names no default ban action in /etc/fail2ban/jail.conf; skipping the firewall tool check"
     return 0
   fi
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    die "fail2ban's default ban action '${action}' needs ${tool}, which is not installed; install it (apt-get install -y ${tool}) or no jail can ban."
+  fi
+  ok "fail2ban bans with ${tool} (default ban action '${action}')"
+}
+
+# fail2ban shuts itself down when a jail cannot be loaded (unreadable logpath,
+# missing ban tool). Ubuntu ships only a SysV script for it, so
+# "systemctl is-active fail2ban" reports "active" even then: ask the daemon.
+wait_for_fail2ban() {
+  # 20 attempts x 0.5s: socket activation plus jail loading on a small VM.
+  for _ in {1..20}; do
+    if fail2ban-client ping >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
+
+log_fail2ban_failure() {
+  local line
+  log "---- systemctl status fail2ban ----"
+  while IFS= read -r line; do
+    log "  ${line}"
+  done < <(systemctl --no-pager --full status fail2ban 2>&1 | tail -n 20 || true)
+  log "---- journalctl -u fail2ban ----"
+  log_unit_failure fail2ban
+  if [[ -r /var/log/fail2ban.log ]]; then
+    log "---- /var/log/fail2ban.log ----"
+    while IFS= read -r line; do
+      log "  ${line}"
+    done < <(tail -n 40 /var/log/fail2ban.log || true)
+  fi
+}
+
+die_fail2ban() {
+  error "$*"
+  log_fail2ban_failure
+  exit 1
+}
+
+configure_fail2ban() {
+  local jail
+  step "Configuring fail2ban (sshd and dashboard jails)"
+  if is_dry_run; then
+    log "DRY-RUN: write /etc/fail2ban/fail2ban.local, filter.d/openhosting-panel.conf and jail.local, create ${OH_LOG_DIR}/panel-access.log, run fail2ban-client -t, restart fail2ban, then check 'fail2ban-client status sshd' and 'fail2ban-client status openhosting-panel'"
+    return 0
+  fi
+  ensure_panel_access_log
+  write_fail2ban_local
+  write_fail2ban_panel_filter
   write_fail2ban_jail
   fail2ban-client -t >/dev/null \
-    || die "The generated /etc/fail2ban/jail.local is not a valid fail2ban configuration."
+    || die "The generated fail2ban configuration is not valid; see /etc/fail2ban/jail.local, /etc/fail2ban/fail2ban.local and ${OH_LOG_FILE}."
+  assert_fail2ban_banaction
   oh_run systemctl enable fail2ban
   oh_run systemctl restart fail2ban
-  systemctl is-active --quiet fail2ban || die "fail2ban is not running; see journalctl -u fail2ban"
-  if fail2ban-client status sshd >/dev/null 2>&1; then
-    ok "fail2ban protects sshd (journald backend, maxretry 5, bantime 1h, incremental)"
-  else
-    warn "The fail2ban sshd jail is not active; check 'fail2ban-client status' and journalctl -u fail2ban."
-  fi
+  wait_for_fail2ban || die_fail2ban "fail2ban does not answer 'fail2ban-client ping' after the restart."
+  for jail in sshd openhosting-panel; do
+    fail2ban-client status "$jail" >/dev/null 2>&1 \
+      || die_fail2ban "fail2ban is running but the '${jail}' jail is not active."
+  done
+  ok "fail2ban protects sshd (journald) and the dashboard (port $(panel_jail_ports), 10 failures in 10m)"
   mark_done fail2ban
+}
+
+# The dashboard jail reads panel-access.log, so that file must not grow without
+# bound. nginx reopens its logs on SIGUSR1, which is what logrotate's default
+# "create" mode needs. copytruncate is deliberately not used: nginx keeps
+# writing at the old offset and would leave a NUL-padded hole for fail2ban.
+configure_logrotate() {
+  step "Configuring log rotation for the panel logs"
+  if is_dry_run; then
+    log "DRY-RUN: write /etc/logrotate.d/openhosting for ${OH_LOG_DIR}/panel-access.log and ${OH_LOG_DIR}/panel-error.log"
+    return 0
+  fi
+  printf '%s\n' \
+    '# Managed by OpenHosting: rotation for the panel logs fail2ban and support read.' \
+    "${OH_LOG_DIR}/panel-access.log ${OH_LOG_DIR}/panel-error.log {" \
+    '    weekly' \
+    '    rotate 8' \
+    '    missingok' \
+    '    notifempty' \
+    '    compress' \
+    '    delaycompress' \
+    '    sharedscripts' \
+    '    postrotate' \
+    '        [ -s /run/nginx.pid ] && kill -USR1 "$(cat /run/nginx.pid)" || true' \
+    '    endscript' \
+    '}' \
+    | write_file /etc/logrotate.d/openhosting 0644
+  ok "Panel logs rotate weekly (8 weeks kept)"
+  mark_done logrotate
 }
 
 configure_cron() {
@@ -1360,6 +1568,38 @@ assert_time_sync() {
   fi
 }
 
+panel_http_code() {
+  curl -sk -o /dev/null -w '%{http_code}' --max-time 5 \
+    "https://127.0.0.1:${OH_PANEL_PORT}/" 2>/dev/null || true
+}
+
+# "not reachable, check panel-error.log" pointed at a file that stays empty when
+# the vhost is never included (nginx never opens its error_log) or when nothing
+# was ever bound. Show what nginx actually listens on and which vhosts it loaded.
+describe_panel_endpoint() {
+  local line enabled_dir loaded
+  enabled_dir="$(nginx_enabled_dir)"
+  log "---- sockets listening on ${OH_PANEL_PORT} ----"
+  while IFS= read -r line; do
+    log "  ${line}"
+  done < <(ss -ltn "sport = :${OH_PANEL_PORT}" 2>/dev/null || true)
+  loaded="$(nginx -T 2>/dev/null || true)"
+  log "---- nginx -T, listeners on ${OH_PANEL_PORT} ----"
+  if grep -qF "listen ${OH_PANEL_PORT}" <<<"$loaded"; then
+    while IFS= read -r line; do
+      log "  ${line}"
+    done < <(grep -nF "listen ${OH_PANEL_PORT}" <<<"$loaded")
+  else
+    log "  none: the panel vhost is not part of the configuration nginx loaded (enabled directory: ${enabled_dir})"
+  fi
+  if [[ -r "${OH_LOG_DIR}/panel-error.log" ]]; then
+    log "---- ${OH_LOG_DIR}/panel-error.log ----"
+    while IFS= read -r line; do
+      log "  ${line}"
+    done < <(tail -n 20 "${OH_LOG_DIR}/panel-error.log" || true)
+  fi
+}
+
 verify_installation() {
   local code
   step "Verifying the installation"
@@ -1373,9 +1613,21 @@ verify_installation() {
   systemctl is-active --quiet nginx || die "nginx is not running; see journalctl -u nginx"
   systemctl is-active --quiet mariadb || die "MariaDB is not running; see journalctl -u mariadb"
   systemctl is-active --quiet "php${OH_PHP_CLI}-fpm" || die "PHP-FPM ${OH_PHP_CLI} is not running"
-  code="$(curl -sk -o /dev/null -w '%{http_code}' "https://127.0.0.1:${OH_PANEL_PORT}/" || true)"
+  # A reload is asynchronous: give nginx a moment to accept connections before
+  # declaring the panel unreachable.
+  code=""
+  for _ in {1..10}; do
+    code="$(panel_http_code)"
+    if [[ -n "$code" && "$code" != "000" ]]; then
+      break
+    fi
+    sleep 1
+  done
   case "$code" in
-    000) die "The panel is not reachable on https://127.0.0.1:${OH_PANEL_PORT}/; check ${OH_LOG_DIR}/panel-error.log" ;;
+    000|'')
+      describe_panel_endpoint
+      die "The panel did not answer on https://127.0.0.1:${OH_PANEL_PORT}/; see the diagnostics above."
+      ;;
     200|302|303) ok "Panel responded with HTTP ${code}" ;;
     *) warn "Panel responded with HTTP ${code}; check ${OH_LOG_DIR}/panel-error.log" ;;
   esac
@@ -1459,6 +1711,7 @@ run_install() {
   configure_sudoers
   configure_firewall
   configure_fail2ban
+  configure_logrotate
   configure_cron
   verify_installation
 }
@@ -1487,6 +1740,7 @@ run_update() {
   configure_sudoers
   configure_firewall
   configure_fail2ban
+  configure_logrotate
   configure_cron
   oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
   verify_installation

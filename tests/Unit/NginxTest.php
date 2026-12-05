@@ -11,6 +11,18 @@ use PHPUnit\Framework\TestCase;
 
 final class NginxTest extends TestCase
 {
+    /** @var list<string> */
+    private array $temporaryFiles = [];
+
+    protected function tearDown(): void
+    {
+        foreach ($this->temporaryFiles as $file) {
+            @unlink($file);
+        }
+
+        $this->temporaryFiles = [];
+    }
+
     public function testReadsTheVersionFromStderrBecauseNginxPrintsItThere(): void
     {
         self::assertSame('1.31.1', $this->nginx('1.31.1', '--with-http_v3_module')->version());
@@ -76,6 +88,50 @@ final class NginxTest extends TestCase
 
         self::assertSame('exit code 1: nginx: [emerg] unknown directive "quic"', $nginx->test()->describe());
         self::assertFalse($nginx->reload()->successful());
+    }
+
+    public function testReadsWhereNginxActuallyLoadsVhostsFrom(): void
+    {
+        // Debian and Ubuntu include both directories.
+        self::assertSame(
+            '/etc/nginx/sites-enabled',
+            $this->nginxWithConfiguration(
+                "include /etc/nginx/conf.d/*.conf;\ninclude /etc/nginx/sites-enabled/*;\n",
+            )->enabledVhostDirectory(),
+        );
+
+        // nginx.org ships conf.d only, so a vhost linked into sites-enabled is
+        // never read: that is what left the panel port unbound.
+        self::assertSame(
+            '/etc/nginx/conf.d',
+            $this->nginxWithConfiguration("include /etc/nginx/conf.d/*.conf;\n")->enabledVhostDirectory(),
+        );
+    }
+
+    public function testIgnoresACommentedOutInclude(): void
+    {
+        self::assertSame(
+            '/etc/nginx/conf.d',
+            $this->nginxWithConfiguration(
+                "#include /etc/nginx/sites-enabled/*;\ninclude /etc/nginx/conf.d/*.conf;\n",
+            )->enabledVhostDirectory(),
+        );
+    }
+
+    public function testFallsBackToConfDBecauseEveryPackagingIncludesIt(): void
+    {
+        $nginx = new Nginx(new RecordingCommandRunner(), PHP_BINARY, '/nonexistent/nginx.conf');
+
+        self::assertSame('/etc/nginx/conf.d', $nginx->enabledVhostDirectory());
+    }
+
+    private function nginxWithConfiguration(string $contents): Nginx
+    {
+        $path = (string) tempnam(sys_get_temp_dir(), 'nginx-conf');
+        file_put_contents($path, $contents);
+        $this->temporaryFiles[] = $path;
+
+        return new Nginx(new RecordingCommandRunner(), PHP_BINARY, $path);
     }
 
     private function nginx(string $version, string $build, string $configuration = ''): Nginx

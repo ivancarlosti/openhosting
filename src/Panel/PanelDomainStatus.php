@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace OpenHosting\Panel;
 
+use OpenHosting\Nginx\Nginx;
+
 /**
  * What `panel:domain:show` reports: the file on disk, whether nginx actually
  * loaded it, and what the certificate looks like.
@@ -19,6 +21,7 @@ final class PanelDomainStatus
         public readonly ?string $certificateType,
         public readonly ?string $issuer,
         public readonly ?string $notAfter,
+        public readonly string $enabledDirectory = Nginx::SITES_ENABLED_DIRECTORY,
     ) {
     }
 
