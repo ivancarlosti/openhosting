@@ -51,9 +51,26 @@ Tests in `tests/Unit/DomainValidatorTest.php` cover injection attempts
 | Panel `.env` | `/opt/openhosting/shared/.env` | 0640 root:openhosting |
 | Panel TLS key | `/etc/openhosting/ssl/panel.key` | 0600 root |
 | Site TLS keys | `/etc/openhosting/ssl/sites/<domain>.key` | 0600 root |
+| ACME webroot | `/var/lib/openhosting/acme` | 0755 root (write: none for the panel) |
 
 The panel can read `.env` but not write it, so a compromised panel cannot
 persist changes by editing its own configuration.
+
+## Certificates
+
+- certbot is the only ACME client, always with `--webroot` into
+  `/var/lib/openhosting/acme`. The challenge directory is served by nginx over
+  plain HTTP, so no nginx plugin and no downtime is involved.
+- `/etc/letsencrypt` is certbot's private state: nginx never reads it. The deploy
+  hook `ohctl panel:domain:sync-certificate` copies the renewed files into
+  `/etc/openhosting/ssl/sites` (0600 key) and reloads nginx, so a renewal cannot
+  leave the expired certificate in use.
+- A domain without a certificate gets a 1-day self-signed placeholder so nginx
+  can load the vhost; `Alt-Svc` and HSTS stay commented out until
+  `CertificateStore::isTrusted()` reports a CA-signed certificate.
+- The ACME account e-mail and the dashboard domain live in the `settings` table;
+  every value that reaches certbot passed through `DomainValidator`/
+  `EmailValidator` first, and commands are always executed from argument arrays.
 
 ## Host hardening
 

@@ -29,6 +29,8 @@ application never runs as root; every privileged action goes through `ohctl`.
   secrets/db-panel.cnf   0600
   ssl/panel.crt, panel.key
   ssl/sites/<domain>.crt, <domain>.key
+/etc/letsencrypt/live/<domain>/  certbot lineage, never read by nginx directly
+/var/lib/openhosting/acme/.well-known/acme-challenge/  HTTP-01 webroot
 /etc/nginx/
   conf.d/00-openhosting-globals.conf
   sites-available/openhosting.conf
@@ -65,6 +67,32 @@ suite and the PHP unit tests both assert this invariant.
 `Alt-Svc` is only advertised once a trusted certificate exists: browsers ignore
 HTTP/3 for hosts with certificate errors, so advertising it earlier produces
 noise in every log.
+
+## Dashboard domain
+
+The panel starts on `https://<hostname>:8443` with a self-signed certificate.
+`ohctl panel:domain:set` promotes it to a real hostname:
+
+1. `resources/vhosts/panel/domain.tpl` is rendered into
+   `/etc/nginx/sites-available/<domain>.conf` and symlinked into
+   `sites-enabled/`. The port 80 server keeps
+   `/.well-known/acme-challenge/` reachable from
+   `/var/lib/openhosting/acme` and redirects everything else; the port 443
+   server serves the panel through `/run/php/openhosting.sock`.
+2. `nginx -t` gates the reload; a rejected vhost is restored byte for byte and
+   the command fails. `nginx -T` then confirms the hostname really is served.
+3. certbot issues the certificate over the webroot (HTTP-01) and
+   `CertificateStore` copies `fullchain.pem`/`privkey.pem` to
+   `/etc/openhosting/ssl/sites/<domain>.{crt,key}` (key 0600). The vhost is
+   re-rendered so `Alt-Svc` and HSTS appear only now.
+4. `settings` records `panel.domain`, `acme.email` and the certificate metadata;
+   an `events` row records the change. The certificate table stays site-scoped.
+
+Renewal runs through certbot's timer with
+`--deploy-hook "ohctl panel:domain:sync-certificate --domain=<domain>"`, which
+re-installs the lineage, re-renders the vhost and reloads nginx. The
+`:8443` listener keeps working, so a broken DNS record never locks an
+administrator out.
 
 ## Data model
 

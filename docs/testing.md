@@ -40,7 +40,30 @@ Ports: MariaDB `13306`, Valkey `16379`.
 - rendered nginx globals declare `listen 443 quic … reuseport` exactly once and
   enable `http2`, `http3` and `Alt-Svc`
 - rendered panel vhosts contain neither `quic` nor `reuseport`
+- the dashboard-domain paths (`/etc/openhosting/ssl/sites`,
+  `/var/lib/openhosting/acme`) and the `certbot` base package are present
 - `--panel-port`, `--dry-run`, `--no-swap` and friends are parsed correctly
+
+## Dashboard domain tests
+
+`tests/Unit/PanelDomainTest.php` drives the whole `ohctl panel:domain:set`
+workflow against a recording `CommandRunner` and temporary directories, so nginx,
+openssl and certbot are never executed:
+
+- the vhost is rendered, enabled and confirmed via `nginx -T`
+- a self-signed placeholder is written first and `Alt-Svc`/HSTS appear only after
+  a certificate is installed
+- `nginx -t` failure restores the previous vhost and fails the command
+- builds without `http_v3` produce a vhost without QUIC listeners
+- the certbot command carries `--webroot`, `--cert-name`, the e-mail and the
+  deploy hook; renewal re-installs the lineage without re-issuing
+
+The rendered vhosts are additionally validated with a real nginx during manual
+testing:
+
+```bash
+docker run --rm nginx:mainline nginx -V 2>&1 | grep http_v3
+```
 
 ## Continuous integration
 

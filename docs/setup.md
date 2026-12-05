@@ -77,6 +77,38 @@ Force a choice with `--nginx=distro` or `--nginx=nginx.org`. The installer
 verifies the module after installation and fails instead of silently shipping a
 vhost that nginx cannot load.
 
+## Dashboard on a custom domain
+
+The panel starts on `https://<hostname>:8443` with a self-signed certificate.
+After pointing a DNS record at the server, promote it to a real hostname:
+
+```bash
+sudo ohctl panel:domain:set --domain=cp.example.com --email=admin@example.com
+```
+
+Requirements: an A/AAAA record for the hostname pointing at this server, port 80
+reachable from the internet (Let's Encrypt HTTP-01), and port 443 open for
+TCP **and** UDP (HTTP/3). certbot is installed by the installer and is also
+installed on demand if it is missing.
+
+The command writes `/etc/nginx/sites-available/cp.example.com.conf`, reloads
+nginx, requests the certificate and installs it as
+`/etc/openhosting/ssl/sites/cp.example.com.{crt,key}`. Renewal is handled by
+certbot's timer with a deploy hook that re-installs the file and reloads nginx.
+Check the result with:
+
+```bash
+sudo ohctl panel:domain:show
+curl -sI https://cp.example.com | grep -i alt-svc   # HTTP/3 is advertised only with a trusted certificate
+```
+
+The `:8443` listener stays available, so an expired or failed certificate never
+locks you out. To go back:
+
+```bash
+sudo ohctl panel:domain:remove --force
+```
+
 ## Upgrading
 
 ```bash

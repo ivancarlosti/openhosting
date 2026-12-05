@@ -35,6 +35,7 @@ OH_LOG_DIR="/var/log/${OH_SLUG}"
 OH_LOG_FILE="${OH_LOG_DIR}/install.log"
 OH_SECRETS="${OH_ETC}/secrets"
 OH_SSL="${OH_ETC}/ssl"
+OH_ACME_WEBROOT="${OH_STATE}/acme"
 OH_APP_DIR="/opt/${OH_SLUG}"
 OH_BIN="/usr/local/bin"
 OH_PHP_CLI="${OH_PHP_CLI:-8.5}"
@@ -480,7 +481,7 @@ install_base_packages() {
   local -a packages=(
     curl wget sudo cron nano fail2ban putty-tools gnupg ca-certificates
     lsb-release unzip chrony locales-all ufw rclone git acl rsync openssl
-    iproute2 logrotate
+    iproute2 logrotate certbot
   )
   info "Installing base packages"
   apt_install "${packages[@]}"
@@ -1002,6 +1003,12 @@ configure_panel_fpm() {
 
 ensure_panel_certificate() {
   local fqdn
+  # Directories the dashboard-domain command depends on: the per-domain
+  # certificates nginx loads and the HTTP-01 webroot that certbot writes to.
+  if ! is_dry_run; then
+    install -d -m 0700 "${OH_SSL}/sites"
+    install -d -m 0755 "${OH_ACME_WEBROOT}/.well-known/acme-challenge"
+  fi
   if [[ -f "${OH_SSL}/panel.crt" && -f "${OH_SSL}/panel.key" ]]; then
     ok "Panel TLS certificate already present"
     return 0
@@ -1217,6 +1224,7 @@ print_summary() {
   printf '  1. Open %s and accept the self-signed certificate.\n' "$url" >&2
   printf '  2. Create the administrator account in the setup wizard.\n' >&2
   printf "  3. Point your domain at this server, add the site, then issue a Let's Encrypt certificate from the panel.\n" >&2
+  printf '  4. Serve the dashboard on a real hostname: sudo ohctl panel:domain:set --domain=cp.example.com --email=you@example.com\n' >&2
   printf '\n' >&2
 }
 

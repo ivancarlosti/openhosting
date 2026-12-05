@@ -48,6 +48,27 @@ Rules enforced by the renderer, the bats suite and the PHP unit tests:
 3. HTTP/3 can be disabled per site (`http3: false` in the template variables),
    which renders `http3 off;` and drops the `Alt-Svc` header.
 
+## Panel dashboard template
+
+`resources/vhosts/panel/domain.tpl` is the vhost `ohctl panel:domain:set` writes
+when the dashboard gets a custom domain. It is not a site template (the panel has
+its own FPM pool and its own certificate), so it uses its own placeholders:
+
+| Placeholder | Value |
+| --- | --- |
+| `{{panel_root}}` | Panel document root (`/opt/openhosting/current/public`) |
+| `{{php_socket}}` | `unix:/run/php/openhosting.sock` |
+| `{{acme_webroot}}` | HTTP-01 webroot (`/var/lib/openhosting/acme`) |
+| `{{certificate}}`, `{{certificate_key}}` | `/etc/openhosting/ssl/sites/<domain>.{crt,key}` |
+| `{{quic_listen}}` | QUIC listeners, or a comment when the build has no `http_v3` module |
+| `{{http3_directive}}` | `http3 on;`, or a comment |
+| `{{hsts_header}}` | `Strict-Transport-Security`, only with a trusted certificate |
+
+Two deliberate differences from a site vhost: it serves
+`/.well-known/acme-challenge/` on port 80 (so certificates can be issued and
+renewed) and it removes `listen … quic` **and** `http3` together, because a build
+without a loaded `http_v3` module rejects both.
+
 ## Example render
 
 ```bash

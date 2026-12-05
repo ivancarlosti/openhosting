@@ -1,0 +1,124 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenHosting\Nginx;
+
+use OpenHosting\System\CommandResult;
+use OpenHosting\System\CommandRunner;
+use OpenHosting\System\SymfonyCommandRunner;
+
+/**
+ * Read-only view of the installed nginx: which version is there, whether it was
+ * built with HTTP/3, and whether a rendered vhost really is part of the
+ * configuration nginx loaded.
+ *
+ * The panel globals file owns "listen 443 quic reuseport"; this class is what
+ * commands use to prove that a newly written vhost is actually served instead of
+ * silently ignored by an nginx that never included it.
+ */
+final class Nginx
+{
+    public function __construct(
+        private readonly CommandRunner $runner = new SymfonyCommandRunner(),
+        private readonly string $binary = '/usr/sbin/nginx',
+    ) {
+    }
+
+    public function isInstalled(): bool
+    {
+        return is_executable($this->binary);
+    }
+
+    /**
+     * Server version as reported by "nginx -v" ("1.31.1"), or an empty string
+     * when nginx is missing.
+     */
+    public function version(): string
+    {
+        $result = $this->runner->run([$this->binary, '-v']);
+        $output = $result->errorOutput !== '' ? $result->errorOutput : $result->output;
+
+        if (preg_match('#nginx/(\d+\.\d+(?:\.\d+)?)#', $output, $matches) === 1) {
+            return $matches[1];
+        }
+
+        return '';
+    }
+
+    /**
+     * Full build options as printed by "nginx -V" (on stderr).
+     */
+    public function buildOptions(): string
+    {
+        $result = $this->runner->run([$this->binary, '-V']);
+
+        return trim($result->errorOutput . "\n" . $result->output);
+    }
+
+    /**
+     * HTTP/3 needs nginx >= 1.25.0 and --with-http_v3_module. The standalone
+     * "http2 on;" directive needs >= 1.25.1, so both are required.
+     */
+    public function hasHttp3Support(): bool
+    {
+        if (!$this->isInstalled()) {
+            return false;
+        }
+
+        $version = $this->version();
+
+        if ($version === '' || version_compare($version, '1.25.1', '<')) {
+            return false;
+        }
+
+        return str_contains($this->buildOptions(), '--with-http_v3_module');
+    }
+
+    public function test(): CommandResult
+    {
+        return $this->runner->run([$this->binary, '-t']);
+    }
+
+    public function reload(): CommandResult
+    {
+        return $this->runner->run([$this->binary, '-s', 'reload']);
+    }
+
+    /**
+     * The configuration nginx currently has on disk, with includes expanded.
+     */
+    public function loadedConfiguration(): string
+    {
+        return $this->runner->run([$this->binary, '-T'])->output;
+    }
+
+    /**
+     * True when "nginx -T" contains a "server_name" directive listing exactly
+     * this hostname. Compared token by token instead of with a regular
+     * expression so a domain can never be interpreted as a pattern.
+     */
+    public function isServerNameLoaded(string $domain): bool
+    {
+        $configuration = $this->loadedConfiguration();
+
+        foreach (preg_split('/\R/', $configuration) ?: [] as $line) {
+            $line = trim($line);
+
+            if (!str_starts_with($line, 'server_name')) {
+                continue;
+            }
+
+            $value = trim(substr($line, strlen('server_name')));
+            $value = rtrim($value, ';');
+
+            foreach (preg_split('/\s+/', $value) ?: [] as $name) {
+                if ($name === $domain) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+}

@@ -27,6 +27,12 @@ sudo DB_ENGINE=MARIADB_12.3 bash install.sh
 
 Then open `https://<server-ip>:8443` and finish the setup wizard.
 
+Serve the dashboard on a real hostname with a Let's Encrypt certificate:
+
+```bash
+sudo ohctl panel:domain:set --domain=cp.example.com --email=you@example.com
+```
+
 Upgrade an existing instance:
 
 ```bash

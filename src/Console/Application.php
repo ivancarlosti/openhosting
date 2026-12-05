@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace OpenHosting\Console;
 
 use OpenHosting\Console\Command\DbMigrateCommand;
+use OpenHosting\Console\Command\PanelDomainRemoveCommand;
+use OpenHosting\Console\Command\PanelDomainSetCommand;
+use OpenHosting\Console\Command\PanelDomainShowCommand;
+use OpenHosting\Console\Command\PanelDomainSyncCertificateCommand;
 use OpenHosting\Console\Command\SiteRenderCommand;
 use Symfony\Component\Console\Application as ConsoleApplication;
 
@@ -22,6 +26,10 @@ final class Application extends ConsoleApplication
 
         $this->addCommands([
             new DbMigrateCommand(),
+            new PanelDomainRemoveCommand(),
+            new PanelDomainSetCommand(),
+            new PanelDomainShowCommand(),
+            new PanelDomainSyncCertificateCommand(),
             new SiteRenderCommand(),
         ]);
     }

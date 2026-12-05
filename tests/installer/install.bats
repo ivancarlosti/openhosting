@@ -181,3 +181,16 @@ teardown() {
   [[ "$output" == *'location ~ \.php$ {'* ]]
   [[ "$output" == *'location ~ /\.(?!well-known) {'* ]]
 }
+
+@test "dashboard-domain paths match what ohctl panel:domain:set writes" {
+  [ "$OH_SSL/sites" = "/etc/openhosting/ssl/sites" ]
+  [ "$OH_ACME_WEBROOT" = "/var/lib/openhosting/acme" ]
+}
+
+@test "install_base_packages installs certbot for the dashboard certificate" {
+  export OH_DRY_RUN=1
+  oh_run() { printf '%s\n' "$*"; }
+  run install_base_packages
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"certbot"* ]]
+}

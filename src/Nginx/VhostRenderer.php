@@ -107,6 +107,61 @@ final class VhostRenderer
         ]);
     }
 
+    /**
+     * Dashboard vhost for a custom domain (`ohctl panel:domain:set`).
+     *
+     * Unlike a site vhost this file also serves the ACME HTTP-01 challenge on
+     * port 80, and it advertises HTTP/3 (Alt-Svc) and HSTS only once a trusted
+     * certificate is installed - announcing h3 over a self-signed certificate
+     * would make browsers fail closed.
+     *
+     * @param array{
+     *     domain: string,
+     *     panelRoot: string,
+     *     certificate: string,
+     *     certificateKey: string,
+     *     phpSocket?: string,
+     *     acmeWebroot?: string,
+     *     logDirectory?: string,
+     *     http3?: bool,
+     *     trustedCertificate?: bool,
+     *     template?: string
+     * } $panel
+     */
+    public function renderPanelDomain(array $panel): string
+    {
+        $domain = DomainValidator::assertDomain($panel['domain']);
+        $trusted = $panel['trustedCertificate'] ?? false;
+        $http3 = $panel['http3'] ?? true;
+        $logDirectory = rtrim($panel['logDirectory'] ?? '/var/log/openhosting', '/');
+        $template = $panel['template'] ?? 'panel/domain.tpl';
+
+        return $this->render($template, [
+            'server_name' => $domain,
+            'panel_root' => rtrim($panel['panelRoot'], '/'),
+            'php_socket' => $panel['phpSocket'] ?? 'unix:/run/php/openhosting.sock',
+            'acme_webroot' => rtrim($panel['acmeWebroot'] ?? '/var/lib/openhosting/acme', '/'),
+            'certificate' => $panel['certificate'],
+            'certificate_key' => $panel['certificateKey'],
+            'nginx_access_log' => sprintf('%s/panel-access.log', $logDirectory),
+            'nginx_error_log' => sprintf('%s/panel-error.log', $logDirectory),
+            // A build without a *loaded* http_v3 module rejects both the QUIC
+            // listeners and the http3 directive, so the two always move together.
+            'quic_listen' => $http3
+                ? "listen 443 quic;\n    listen [::]:443 quic;"
+                : '# No QUIC listener: this nginx build has no loaded --with-http_v3_module',
+            'http3_directive' => $http3
+                ? 'http3 on;'
+                : '# HTTP/3 is disabled on this nginx build',
+            'alt_svc_header' => $trusted && $http3
+                ? 'add_header Alt-Svc \'h3=":443"; ma=86400\' always;'
+                : '# Alt-Svc is announced once a trusted certificate is installed',
+            'hsts_header' => $trusted
+                ? 'add_header Strict-Transport-Security "max-age=31536000" always;'
+                : '# HSTS is enabled once a trusted certificate is installed',
+        ]);
+    }
+
     private function load(string $template): string
     {
         $path = $this->templateDirectory . '/' . $template;
