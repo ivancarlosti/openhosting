@@ -122,6 +122,7 @@ This is safe to run repeatedly. It adds a new release under
 
 | Symptom | Action |
 | --- | --- |
+| `SQLSTATE[HY000] [1130] Host '127.0.0.1' is not allowed to connect` (or `[1045] Access denied for user 'openhosting'@'127.0.0.1'`) | The panel database account is missing its loopback TCP grant. Re-run the installer (`sudo bash install.sh` or `sudo bash install.sh --update`); it reconciles `'openhosting'@'localhost'` and `'openhosting'@'127.0.0.1'` from `/etc/openhosting/secrets/db-panel.cnf` |
 | `Panel returned HTTP 502` | `systemctl status php8.5-fpm`, then `journalctl -u php8.5-fpm -n 100` |
 | `nginx -t` fails after a site change | Check `/var/log/openhosting/panel-error.log`; the panel rolls the vhost back automatically |
 | HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |

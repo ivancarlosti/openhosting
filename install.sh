@@ -48,6 +48,11 @@ OH_DRY_RUN="${OH_DRY_RUN:-0}"
 OH_VERBOSE="${OH_VERBOSE:-0}"
 OH_UPDATE="${OH_UPDATE:-0}"
 DB_ENGINE="${DB_ENGINE:-MARIADB_12.3}"
+OH_DB_HOST="${OH_DB_HOST:-127.0.0.1}"
+# MariaDB runs with skip-name-resolve, so a TCP connection from the loopback
+# address is matched as host "127.0.0.1" and never resolved to "localhost".
+# Every account the panel uses therefore exists for both loopback hosts.
+OH_DB_LOOPBACK_HOSTS=(localhost "${OH_DB_HOST}")
 OPENHOSTING_VERSION="${OPENHOSTING_VERSION:-main}"
 OPENHOSTING_REPO="${OPENHOSTING_REPO:-ivancarlosti/openhosting}"
 
@@ -726,6 +731,65 @@ random_password() {
 mariadb_root_cnf() { printf '%s/db-root.cnf' "$OH_SECRETS"; }
 panel_db_cnf()     { printf '%s/db-panel.cnf' "$OH_SECRETS"; }
 
+panel_db_hosts() { printf '%s\n' "${OH_DB_LOOPBACK_HOSTS[@]}"; }
+
+panel_db_host_list() { local IFS=','; printf '%s\n' "${OH_DB_LOOPBACK_HOSTS[*]}"; }
+
+# Idempotent SQL for every loopback account the panel may connect from:
+# 'localhost' for the unix socket, 127.0.0.1 for the TCP connection PDO opens.
+# Without the TCP account MariaDB rejects the panel with
+# "Host '127.0.0.1' is not allowed to connect" because skip-name-resolve
+# stops it from resolving the loopback address to "localhost".
+panel_db_account_sql() {
+  local user="$1" password="$2" host
+  for host in "${OH_DB_LOOPBACK_HOSTS[@]}"; do
+    cat <<SQL
+CREATE USER IF NOT EXISTS '${user}'@'${host}' IDENTIFIED BY '${password}';
+ALTER USER '${user}'@'${host}' IDENTIFIED BY '${password}';
+GRANT ALL PRIVILEGES ON \`${user}\`.* TO '${user}'@'${host}';
+SQL
+  done
+}
+
+# Root client for SQL read from stdin: unix_socket authentication on a fresh
+# install, the stored root credentials file afterwards. --defaults-file must
+# stay the first argument, so it cannot be replaced by a later cli option.
+mariadb_root_exec() {
+  local root_cnf
+  root_cnf="$(mariadb_root_cnf)"
+  if [[ -f "$root_cnf" ]]; then
+    mariadb --defaults-file="$root_cnf"
+  else
+    mariadb --protocol=socket -uroot
+  fi
+}
+
+ensure_panel_db_account() {
+  local panel_cnf panel_pw="${1:-}"
+  panel_cnf="$(panel_db_cnf)"
+  if is_dry_run; then
+    log "DRY-RUN: reconcile the panel database account for $(panel_db_host_list)"
+    return 0
+  fi
+  if [[ -z "$panel_pw" ]]; then
+    [[ -f "$panel_cnf" ]] || die "Panel database credentials are missing at ${panel_cnf}; re-run the installer."
+    panel_pw="$(awk -F= '/^password=/{print $2; exit}' "$panel_cnf")"
+  fi
+  [[ "$panel_pw" =~ ^[A-Za-z0-9]+$ ]] || die "Refusing to use an unexpected panel database password from ${panel_cnf}."
+  panel_db_account_sql openhosting "$panel_pw" | mariadb_root_exec
+  ok "Panel database user 'openhosting' is granted for $(panel_db_host_list)"
+}
+
+assert_panel_db_connectivity() {
+  if is_dry_run; then
+    log "DRY-RUN: SELECT 1 as the panel database user over ${OH_DB_HOST}:3306"
+    return 0
+  fi
+  mariadb --defaults-file="$(panel_db_cnf)" --protocol=tcp --host="$OH_DB_HOST" --port=3306 \
+      -e 'SELECT 1' >/dev/null \
+    || die "The panel database user cannot connect to MariaDB over ${OH_DB_HOST}:3306; check the grants in ${OH_SECRETS}."
+}
+
 tune_mariadb() {
   printf '%s\n' \
     '[mysqld]' \
@@ -753,22 +817,22 @@ configure_mariadb() {
   systemctl restart mariadb
   if [[ -f "$root_cnf" && -f "$panel_cnf" ]]; then
     ok "MariaDB credentials already exist in ${OH_SECRETS}"
+    # Re-assert the loopback accounts so an installation created before the
+    # 127.0.0.1 grant existed is repaired by simply re-running the installer.
+    ensure_panel_db_account
     return 0
   fi
   root_pw="$(random_password 40)"
   panel_pw="$(random_password 40)"
-  mariadb --protocol=socket -uroot <<SQL
+  cat <<SQL | mariadb_root_exec
 ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket OR mysql_native_password USING PASSWORD('${root_pw}');
 DROP DATABASE IF EXISTS test;
 DELETE FROM mysql.global_priv WHERE User = '';
 CREATE DATABASE IF NOT EXISTS \`openhosting\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-CREATE USER IF NOT EXISTS 'openhosting'@'localhost' IDENTIFIED BY '${panel_pw}';
-ALTER USER 'openhosting'@'localhost' IDENTIFIED BY '${panel_pw}';
-GRANT ALL PRIVILEGES ON \`openhosting\`.* TO 'openhosting'@'localhost';
-FLUSH PRIVILEGES;
 SQL
   printf '[client]\nuser=root\npassword=%s\n' "$root_pw" | write_file "$root_cnf" 0600
   printf '[client]\nuser=openhosting\npassword=%s\ndatabase=openhosting\n' "$panel_pw" | write_file "$panel_cnf" 0600
+  ensure_panel_db_account "$panel_pw"
   ok "MariaDB root and panel credentials written to ${OH_SECRETS}"
 }
 
@@ -922,7 +986,7 @@ APP_URL=https://${fqdn}:${OH_PANEL_PORT}
 APP_TIMEZONE=UTC
 
 DB_ENGINE=${DB_ENGINE}
-DB_HOST=127.0.0.1
+DB_HOST=${OH_DB_HOST}
 DB_PORT=3306
 DB_DATABASE=openhosting
 DB_USERNAME=openhosting
@@ -950,6 +1014,7 @@ run_migrations() {
     log "DRY-RUN: php${OH_PHP_CLI} ${current}/bin/ohctl db:migrate --force"
     return 0
   fi
+  assert_panel_db_connectivity
   oh_run runuser -u "$OH_USER" -- "php${OH_PHP_CLI}" "${current}/bin/ohctl" db:migrate --force
 }
 
@@ -1188,6 +1253,7 @@ verify_installation() {
   fi
   nginx -t
   mariadb --defaults-file="$(mariadb_root_cnf)" -e 'SELECT 1' >/dev/null
+  assert_panel_db_connectivity
   systemctl is-active --quiet nginx || die "nginx is not running; see journalctl -u nginx"
   systemctl is-active --quiet mariadb || die "MariaDB is not running; see journalctl -u mariadb"
   systemctl is-active --quiet "php${OH_PHP_CLI}-fpm" || die "PHP-FPM ${OH_PHP_CLI} is not running"
@@ -1287,6 +1353,12 @@ run_update() {
   install_nginx
   if ! command -v valkey-server >/dev/null 2>&1; then
     install_valkey
+  fi
+  # Repairs the panel grants on installations created before the loopback TCP
+  # account existed; no MariaDB restart, so live sites are not interrupted.
+  if command -v mariadb >/dev/null 2>&1 \
+    && [[ -f "$(mariadb_root_cnf)" && -f "$(panel_db_cnf)" ]]; then
+    ensure_panel_db_account
   fi
   deploy_panel
   write_panel_config

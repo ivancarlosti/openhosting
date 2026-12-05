@@ -194,3 +194,67 @@ teardown() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"certbot"* ]]
 }
+
+@test "panel_db_hosts covers localhost and the TCP loopback the panel dials" {
+  OH_DB_HOST=127.0.0.1
+  OH_DB_LOOPBACK_HOSTS=(localhost "$OH_DB_HOST")
+  run panel_db_hosts
+  [ "$status" -eq 0 ]
+  [ "$output" = "localhost
+127.0.0.1" ]
+}
+
+@test "panel_db_host_list renders both loopback hosts on one line" {
+  OH_DB_HOST=127.0.0.1
+  OH_DB_LOOPBACK_HOSTS=(localhost "$OH_DB_HOST")
+  run panel_db_host_list
+  [ "$status" -eq 0 ]
+  [ "$output" = "localhost,127.0.0.1" ]
+}
+
+@test "panel_db_account_sql creates and grants both loopback accounts" {
+  OH_DB_HOST=127.0.0.1
+  OH_DB_LOOPBACK_HOSTS=(localhost "$OH_DB_HOST")
+  run panel_db_account_sql openhosting 'sekret123'
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"CREATE USER IF NOT EXISTS 'openhosting'@'localhost' IDENTIFIED BY 'sekret123';"* ]]
+  [[ "$output" == *"CREATE USER IF NOT EXISTS 'openhosting'@'127.0.0.1' IDENTIFIED BY 'sekret123';"* ]]
+  [[ "$output" == *"GRANT ALL PRIVILEGES ON \`openhosting\`.* TO 'openhosting'@'127.0.0.1';"* ]]
+  [ "$(grep -c "GRANT ALL PRIVILEGES" <<<"$output")" -eq 2 ]
+}
+
+@test "write_panel_config dials a host that is granted" {
+  OH_DB_HOST=127.0.0.1
+  OH_DB_LOOPBACK_HOSTS=(localhost "$OH_DB_HOST")
+  run panel_db_hosts
+  [[ "$output" == *"$OH_DB_HOST"* ]]
+  grep -q '^DB_HOST=${OH_DB_HOST}$' "${BATS_TEST_DIRNAME}/../../install.sh"
+  grep -q 'OH_DB_LOOPBACK_HOSTS=(localhost "${OH_DB_HOST}")' "${BATS_TEST_DIRNAME}/../../install.sh"
+}
+
+@test "ensure_panel_db_account refuses passwords that could break the SQL" {
+  export OH_SECRETS="${BATS_TEST_TMPDIR}/secrets"
+  mkdir -p "$OH_SECRETS"
+  printf '[client]\nuser=openhosting\npassword=bad;DROP\n' >"${OH_SECRETS}/db-panel.cnf"
+  run ensure_panel_db_account
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Refusing to use an unexpected panel database password"* ]]
+}
+
+@test "ensure_panel_db_account dies when the panel credentials are missing" {
+  export OH_SECRETS="${BATS_TEST_TMPDIR}/empty-secrets"
+  mkdir -p "$OH_SECRETS"
+  run ensure_panel_db_account
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Panel database credentials are missing"* ]]
+}
+
+@test "configure_mariadb reconciles the loopback account on every run" {
+  grep -q 'ensure_panel_db_account' <<<"$(declare -f configure_mariadb)"
+  grep -q 'ensure_panel_db_account' <<<"$(declare -f run_update)"
+}
+
+@test "verify_installation probes the panel user over TCP, not only root" {
+  grep -q 'assert_panel_db_connectivity' <<<"$(declare -f verify_installation)"
+  grep -q 'assert_panel_db_connectivity' <<<"$(declare -f run_migrations)"
+}

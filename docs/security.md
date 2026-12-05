@@ -77,6 +77,11 @@ persist changes by editing its own configuration.
 - UFW enabled with SSH, 80/tcp, 443/tcp, 443/udp and the panel port only.
 - fail2ban enabled with an sshd jail.
 - MariaDB bound to `127.0.0.1`, anonymous users removed, `local_infile=0`.
+- MariaDB runs with `skip-name-resolve`, so a TCP connection from the loopback
+  address is matched as host `127.0.0.1` and is never resolved to `localhost`.
+  Every database account the panel uses is therefore granted for both
+  `'localhost'` (unix socket) and `'127.0.0.1'` (the TCP connection PDO opens);
+  the installer re-asserts them on every run.
 - Valkey bound to loopback with `protected-mode yes`.
 - Panel nginx vhost sends `X-Frame-Options`, `X-Content-Type-Options`,
   `Referrer-Policy` and denies access to dotfiles.
