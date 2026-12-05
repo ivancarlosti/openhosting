@@ -582,6 +582,89 @@ teardown() {
   [ "$output" = "/etc/nginx/conf.d" ]
 }
 
+@test "nginx_worker_account reads user and group from nginx.conf" {
+  conf="${BATS_TEST_TMPDIR}/nginx.conf"
+  printf '%s\n' 'user nginx nginx;' 'worker_processes auto;' >"$conf"
+  # Emulate the nginx.org account; the test must not depend on the host passwd.
+  id() {
+    case "$*" in
+      "-u nginx") return 0 ;;
+      "-gn nginx") printf 'nginx\n'; return 0 ;;
+    esac
+    command id "$@"
+  }
+  run nginx_worker_account "$conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "nginx nginx" ]
+}
+
+@test "nginx_worker_account takes the user alone when nginx.conf names no group" {
+  conf="${BATS_TEST_TMPDIR}/user-only.conf"
+  printf '%s\n' 'user  nginx;' >"$conf"
+  nginx_build_flag() { :; }
+  id() {
+    case "$*" in
+      "-u nginx") return 0 ;;
+      "-gn nginx") printf 'nginx\n'; return 0 ;;
+    esac
+    command id "$@"
+  }
+  run nginx_worker_account "$conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "nginx nginx" ]
+}
+
+@test "nginx_worker_account falls back to the build flags without a user directive" {
+  conf="${BATS_TEST_TMPDIR}/no-user.conf"
+  # A commented-out directive is not a directive.
+  printf '%s\n' '#user  nobody;' 'worker_processes auto;' >"$conf"
+  nginx_build_flag() {
+    case "$1" in
+      user | group) printf 'nginx' ;;
+    esac
+  }
+  id() {
+    case "$*" in
+      "-u nginx") return 0 ;;
+      "-gn nginx") printf 'nginx\n'; return 0 ;;
+    esac
+    command id "$@"
+  }
+  run nginx_worker_account "$conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "nginx nginx" ]
+}
+
+@test "nginx_worker_account never returns an account the host does not have" {
+  conf="${BATS_TEST_TMPDIR}/nginx.org.conf"
+  printf '%s\n' 'user nginx nginx;' >"$conf"
+  nginx_build_flag() { :; }
+  id() {
+    case "$*" in
+      "-u nginx") return 1 ;;
+      "-u www-data") return 0 ;;
+      "-gn www-data") printf 'www-data\n'; return 0 ;;
+    esac
+    command id "$@"
+  }
+  # PHP-FPM cannot chown its socket to a name that is not in /etc/passwd.
+  run nginx_worker_account "$conf"
+  [ "$status" -eq 0 ]
+  [ "$output" = "www-data www-data" ]
+}
+
+@test "the panel pool socket belongs to the nginx worker account" {
+  body="$(declare -f configure_panel_fpm)"
+  grep -q 'nginx_worker_account' <<<"$body"
+  grep -q 'assert_panel_socket_access' <<<"$body"
+  grep -q 'listen.owner = ${worker_user}' <<<"$body"
+  grep -q 'listen.group = ${worker_group}' <<<"$body"
+  # www-data is only correct for the distro nginx; the nginx.org build that
+  # replaces it wherever HTTP/3 is missing runs as nginx.
+  ! grep -q 'listen.owner = www-data' <<<"$body"
+  ! grep -q 'listen.group = www-data' <<<"$body"
+}
+
 @test "configure_nginx proves the panel vhost is part of the loaded configuration" {
   body="$(declare -f configure_nginx)"
   grep -q 'nginx_enabled_dir' <<<"$body"
@@ -731,5 +814,55 @@ teardown() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"State Recv-Q"* ]]
   [[ "$output" == *"not part of the configuration nginx loaded (enabled directory: /etc/nginx/conf.d)"* ]]
+}
+
+@test "describe_panel_socket names the account nginx runs as" {
+  nginx_worker_account() { printf 'nginx nginx\n'; }
+  log() { printf '%s\n' "$*"; }
+  OH_PHP_CLI=8.5
+  run describe_panel_socket
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"nginx workers run as nginx:nginx"* ]]
+  # Either the socket is there and usable, or the reason is spelled out.
+  [[ "$output" == *"/run/php/openhosting.sock"* ]]
+}
+
+@test "assert_panel_socket_access dies when the socket never appears" {
+  is_dry_run() { return 1; }
+  sleep() { :; }
+  describe_panel_socket() { printf 'SOCKET DIAGNOSTICS\n'; }
+  run assert_panel_socket_access nginx
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"SOCKET DIAGNOSTICS"* ]]
+  [[ "$output" == *"php${OH_PHP_CLI}-fpm"* ]]
+  [[ "$output" == *"/run/php/openhosting.sock"* ]]
+}
+
+@test "assert_panel_socket_access only logs in dry-run mode" {
+  is_dry_run() { return 0; }
+  log() { printf '%s\n' "$*"; }
+  run assert_panel_socket_access nginx
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"DRY-RUN"* ]]
+}
+
+@test "verify_installation reports a 502 with the socket owner" {
+  nginx() { return 0; }
+  mariadb() { return 0; }
+  mariadb_root_cnf() { printf '/dev/null\n'; }
+  assert_panel_db_connectivity() { :; }
+  systemctl() { return 0; }
+  sleep() { :; }
+  nginx_has_http3() { return 0; }
+  nginx_version() { printf '1.29.0\n'; }
+  assert_time_sync() { :; }
+  panel_http_code() { printf '502\n'; }
+  describe_panel_socket() { printf 'SOCKET DIAGNOSTICS\n'; }
+  warn() { printf 'WARN: %s\n' "$*"; }
+  run verify_installation
+  # A gateway error is loud and explained, but not fatal: the panel is up.
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"SOCKET DIAGNOSTICS"* ]]
+  [[ "$output" == *"HTTP 502"* ]]
 }
 

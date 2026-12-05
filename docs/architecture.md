@@ -53,7 +53,8 @@ application never runs as root; every privileged action goes through `ohctl`.
 3. PHP requests are proxied to `127.0.0.1:<php-fpm-port>`, the pool dedicated to
    that site and PHP version, which runs as `<site-user>`.
 4. The panel itself listens on its own port and proxies PHP to
-   `/run/php/openhosting.sock` as `openhosting`.
+   `/run/php/openhosting.sock`, owned by the account nginx workers run as and
+   serving the pool as `openhosting`.
 
 ## HTTP/3 ownership
 
@@ -81,6 +82,29 @@ and nothing is bound to the port — the panel then looks down while its
 therefore detected (`<enabled-dir>` above is `sites-enabled` or `conf.d`), a
 stale link in the other directory is removed, and the installer fails unless
 `nginx -T` contains `listen <panel-port> ssl;`.
+
+## Panel socket ownership
+
+nginx connects to `/run/php/openhosting.sock` as the account its worker
+processes run as, so that account must be the socket's owner: PHP-FPM creates
+the socket `0660`, and a socket owned by `www-data` while nginx runs as `nginx`
+answers every panel request with `502` and logs
+
+```
+connect() to unix:/run/php/openhosting.sock failed (13: Permission denied)
+```
+
+in `/var/log/openhosting/panel-error.log`. That account is not always
+`www-data`: the Debian and Ubuntu nginx packages run as `www-data`, but the
+nginx.org mainline package that replaces them wherever the distro build lacks
+HTTP/3 is compiled `--user=nginx --group=nginx` and ships `user nginx;` — so the
+installer used to hard-code an owner that the very nginx it had just installed
+could not use. `nginx_worker_account()` therefore reads the `user` directive of
+`/etc/nginx/nginx.conf`, falls back to `--user=`/`--group=` from `nginx -V`,
+skips names the host has no account for, and `configure_panel_fpm` writes the
+result into `listen.owner`/`listen.group`. `assert_panel_socket_access()` then
+waits for the socket and checks it as that account, because a wrong owner is
+invisible to `nginx -t`, to `systemctl status` and to the PHP-FPM log.
 
 ## Dashboard domain
 

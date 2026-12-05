@@ -67,7 +67,21 @@ Ports: MariaDB `13306`, Valkey `16379`.
   `listen <port> ssl;`
 - `verify_installation` retries the HTTPS probe before failing, stops as soon as
   nginx answers, and calls `describe_panel_endpoint` (`ss`, `nginx -T`, the
-  enabled directory, the log tail) when it never does
+  enabled directory, the socket owner, the log tail) when it never does
+- `nginx_worker_account` reads `user <name> <group>;` from `nginx.conf`, takes
+  the primary group when only a user is named, falls back to the
+  `--user=`/`--group=` build flags when the directive is missing or commented
+  out, and never returns a name the host has no account for (the stubs make the
+  result independent of the test host's `/etc/passwd`)
+- `configure_panel_fpm` writes those names into `listen.owner`/`listen.group`
+  and no longer hard-codes `www-data` (correct only for the distribution nginx,
+  not for the nginx.org build that replaces it), then calls
+  `assert_panel_socket_access`
+- `assert_panel_socket_access` waits for the socket, is a no-op with a log line
+  in `--dry-run` and dies after the wait with the socket diagnostics
+- `describe_panel_socket` prints the socket and `/run/php` ownership next to the
+  account nginx workers run as, and `verify_installation` calls it on
+  `502`/`503`/`504` without failing (nginx answered; the panel is up)
 - `configure_logrotate` rotates only `panel-access.log`/`panel-error.log`, keeps
   8 weeks and signals nginx with `kill -USR1` instead of `copytruncate`
 - `ensure_panel_access_log` creates the file `root:adm 0640` that a missing
@@ -124,6 +138,9 @@ sudo ohctl site:render --domain=example.com --site-user=example-com \
   --root=/home/example-com/htdocs/example.com --php=8.6
 nginx -t
 curl -kI https://127.0.0.1:8443/
+ls -l /run/php/openhosting.sock                  # owner == the nginx worker account
+ps -o user= -C nginx | sort -u                   # nginx: the socket owner above
+sudo -u nginx test -w /run/php/openhosting.sock && echo socket ok
 ```
 
 ### Fail2ban and the clock

@@ -1076,12 +1076,50 @@ run_migrations() {
 # PHP-FPM pool, TLS and nginx
 # ---------------------------------------------------------------------------
 
+# The panel pool hands its socket to the account nginx workers run as, because
+# nginx connects to it as that account. It is not always www-data: the Debian
+# and Ubuntu packages run as www-data, while the nginx.org mainline package -
+# what the installer switches to whenever the distribution nginx lacks
+# --with-http_v3_module (Ubuntu 22.04/24.04, Debian 12) - is built with
+# --user=nginx --group=nginx and ships "user nginx;" in /etc/nginx/nginx.conf.
+# Hard-coding www-data left the socket unreadable for nginx, so every panel
+# request answered "502 ... connect() to unix:/run/php/openhosting.sock failed
+# (13: Permission denied)" while nginx, systemctl and the pool log were clean.
+nginx_build_flag() {
+  # --user= / --group= the binary was compiled with; "nginx -V" prints to stderr.
+  nginx -V 2>&1 | tr ' ' '\n' | sed -n "s/^--$1=//p" | head -n 1 || true
+}
+
+# Prints "<user> <group>" for the account nginx worker processes run as.
+nginx_worker_account() {
+  local conf="${1:-/etc/nginx/nginx.conf}" user="" group="" directive=""
+  if [[ -r "$conf" ]]; then
+    directive="$(awk '$1 == "user" { sub(/;$/, "", $2); sub(/;$/, "", $3); print $2, $3; exit }' "$conf")"
+  fi
+  read -r user group <<<"$directive"
+  user="${user:-$(nginx_build_flag user)}"
+  group="${group:-$(nginx_build_flag group)}"
+  # PHP-FPM cannot chown its socket to an account this host does not have.
+  if ! id -u "$user" >/dev/null 2>&1; then
+    if id -u nginx >/dev/null 2>&1; then
+      user="nginx"
+    else
+      user="www-data"
+    fi
+  fi
+  if ! getent group "$group" >/dev/null 2>&1; then
+    group="$(id -gn "$user" 2>/dev/null || printf '%s' "$user")"
+  fi
+  printf '%s %s\n' "$user" "$group"
+}
+
 configure_panel_fpm() {
   local pool_dir="/etc/php/${OH_PHP_CLI}/fpm/pool.d"
-  local sessions="${OH_APP_DIR}/shared/sessions"
+  local sessions="${OH_APP_DIR}/shared/sessions" worker_user worker_group
   step "Configuring the panel PHP-FPM pool (PHP ${OH_PHP_CLI})"
+  read -r worker_user worker_group <<<"$(nginx_worker_account)"
   if is_dry_run; then
-    log "DRY-RUN: write ${pool_dir}/openhosting.conf"
+    log "DRY-RUN: write ${pool_dir}/openhosting.conf (socket ${worker_user}:${worker_group} 0660)"
     return 0
   fi
   [[ -d "$pool_dir" ]] || die "PHP-FPM pool directory ${pool_dir} is missing; PHP ${OH_PHP_CLI} FPM was not installed."
@@ -1092,8 +1130,8 @@ configure_panel_fpm() {
     "user = ${OH_USER}" \
     "group = ${OH_USER}" \
     'listen = /run/php/openhosting.sock' \
-    'listen.owner = www-data' \
-    'listen.group = www-data' \
+    "listen.owner = ${worker_user}" \
+    "listen.group = ${worker_group}" \
     'listen.mode = 0660' \
     'pm = dynamic' \
     'pm.max_children = 12' \
@@ -1117,6 +1155,9 @@ configure_panel_fpm() {
     | write_file "${pool_dir}/openhosting.conf" 0644
   oh_run systemctl enable "php${OH_PHP_CLI}-fpm"
   oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
+  # A wrong owner is invisible to "nginx -t", to systemctl and to the pool log;
+  # it only surfaces as a 502 in the browser. Prove the socket works right here.
+  assert_panel_socket_access "$worker_user"
   mark_done panel-fpm
 }
 
@@ -1573,6 +1614,57 @@ panel_http_code() {
     "https://127.0.0.1:${OH_PANEL_PORT}/" 2>/dev/null || true
 }
 
+# Facts that explain a 502 on the panel port: who owns the pool socket and
+# which account nginx runs its workers as. Both are local, so the installer can
+# report them instead of leaving the operator with "Bad Gateway" and a clean log.
+describe_panel_socket() {
+  local socket="/run/php/openhosting.sock" user group line
+  read -r user group <<<"$(nginx_worker_account)"
+  log "---- panel PHP-FPM socket ----"
+  while IFS= read -r line; do
+    log "  ${line}"
+  done < <(ls -ld /run/php "$socket" 2>&1 || true)
+  log "  nginx workers run as ${user}:${group}"
+  if [[ ! -S "$socket" ]]; then
+    log "  ${socket} is missing: php${OH_PHP_CLI}-fpm is not listening (journalctl -u php${OH_PHP_CLI}-fpm -n 50)"
+    return 0
+  fi
+  # Connect(2) on a unix socket needs write permission on the inode and search
+  # permission on /run/php; "test -w" as that account checks exactly that.
+  if runuser -u "$user" -- test -w "$socket" 2>/dev/null; then
+    log "  ${user} can write to ${socket}"
+  else
+    log "  ${user} cannot write to ${socket}: listen.owner/listen.group in /etc/php/${OH_PHP_CLI}/fpm/pool.d/openhosting.conf must name ${user}:${group}"
+  fi
+}
+
+# Waits for the panel pool socket and proves the account nginx workers run as
+# can use it. The socket is created by PHP-FPM a moment after "systemctl
+# restart" returns, hence the wait; a mismatch between the socket owner and the
+# nginx worker account is fatal because every panel request would answer 502.
+assert_panel_socket_access() {
+  local user="$1" socket="/run/php/openhosting.sock" exists=0
+  if is_dry_run; then
+    log "DRY-RUN: wait for ${socket} and check that ${user} can use it"
+    return 0
+  fi
+  for _ in {1..20}; do
+    if [[ -S "$socket" ]]; then
+      exists=1
+      if runuser -u "$user" -- test -w "$socket" 2>/dev/null; then
+        ok "Panel socket ${socket} is usable by ${user}"
+        return 0
+      fi
+    fi
+    sleep 0.5
+  done
+  describe_panel_socket
+  if ((exists)); then
+    die "php${OH_PHP_CLI}-fpm created ${socket} but ${user} cannot use it; check listen.owner/listen.group in /etc/php/${OH_PHP_CLI}/fpm/pool.d/openhosting.conf."
+  fi
+  die "php${OH_PHP_CLI}-fpm did not create ${socket}; see journalctl -u php${OH_PHP_CLI}-fpm -n 100."
+}
+
 # "not reachable, check panel-error.log" pointed at a file that stays empty when
 # the vhost is never included (nginx never opens its error_log) or when nothing
 # was ever bound. Show what nginx actually listens on and which vhosts it loaded.
@@ -1592,6 +1684,7 @@ describe_panel_endpoint() {
   else
     log "  none: the panel vhost is not part of the configuration nginx loaded (enabled directory: ${enabled_dir})"
   fi
+  describe_panel_socket
   if [[ -r "${OH_LOG_DIR}/panel-error.log" ]]; then
     log "---- ${OH_LOG_DIR}/panel-error.log ----"
     while IFS= read -r line; do
@@ -1629,6 +1722,12 @@ verify_installation() {
       die "The panel did not answer on https://127.0.0.1:${OH_PANEL_PORT}/; see the diagnostics above."
       ;;
     200|302|303) ok "Panel responded with HTTP ${code}" ;;
+    502|503|504)
+      # A gateway error is nginx answering without PHP: the pool socket, not the
+      # vhost, is the usual culprit.
+      describe_panel_socket
+      warn "Panel responded with HTTP ${code}; see the socket diagnostics above and ${OH_LOG_DIR}/panel-error.log"
+      ;;
     *) warn "Panel responded with HTTP ${code}; check ${OH_LOG_DIR}/panel-error.log" ;;
   esac
   if nginx_has_http3; then

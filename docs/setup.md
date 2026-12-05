@@ -54,15 +54,17 @@ fallback engine.
 4. Panel user `openhosting`, release directory `/opt/openhosting`, secrets in
    `/etc/openhosting/secrets` (0600), self-signed certificate in
    `/etc/openhosting/ssl`.
-5. Panel PHP-FPM pool on `/run/php/openhosting.sock`, nginx vhost on the panel
+5. Panel PHP-FPM pool on `/run/php/openhosting.sock`, owned by the account nginx
+   workers run as (`www-data` for the distribution package, `nginx` for
+   nginx.org mainline — detected, never assumed), nginx vhost on the panel
    port, HTTP/3 catch-all server, sudoers allowlist, UFW rules (including
    `443/udp`), the fail2ban `sshd` jail in `/etc/fail2ban/jail.local`, cron jobs.
    nginx is enabled and started through `reload_or_start` (never left to the
    package auto-start), then reloaded once the panel vhost exists, so a host
    where services are not started by `apt` still ends up serving.
 6. Migrations, `nginx -t`, MariaDB connectivity check, `fail2ban-client -t`,
-   an HTTPS probe of the panel and a chrony clock check, then the URL and next
-   steps.
+   an HTTPS probe of the panel (a `502` prints the socket owner and the account
+   nginx runs as) and a chrony clock check, then the URL and next steps.
 
 Logs: `/var/log/openhosting/install.log`.
 
@@ -80,7 +82,11 @@ HTTP/3 requires nginx 1.25 or newer compiled with `--with-http_v3_module`:
 
 Force a choice with `--nginx=distro` or `--nginx=nginx.org`. The installer
 verifies the module after installation and fails instead of silently shipping a
-vhost that nginx cannot load.
+vhost that nginx cannot load. The two packages also disagree on the account
+their workers run as (`www-data` vs `nginx`), so the installer reads it from
+`/etc/nginx/nginx.conf` and gives the panel socket to that account instead of
+assuming `www-data` — see
+[Panel socket ownership](architecture.md#panel-socket-ownership).
 
 ## Dashboard on a custom domain
 
@@ -128,7 +134,7 @@ This is safe to run repeatedly. It adds a new release under
 | Symptom | Action |
 | --- | --- |
 | `SQLSTATE[HY000] [1130] Host '127.0.0.1' is not allowed to connect` (or `[1045] Access denied for user 'openhosting'@'127.0.0.1'`) | The panel database account is missing its loopback TCP grant. Re-run the installer (`sudo bash install.sh` or `sudo bash install.sh --update`); it reconciles `'openhosting'@'localhost'` and `'openhosting'@'127.0.0.1'` from `/etc/openhosting/secrets/db-panel.cnf` |
-| `Panel returned HTTP 502` | `systemctl status php8.5-fpm`, then `journalctl -u php8.5-fpm -n 100` |
+| `Panel returned HTTP 502` | nginx answered, PHP-FPM did not: the pool socket is either missing or owned by the wrong account. `ls -l /run/php/openhosting.sock` and `ps -o user= -C nginx \| sort -u` must name the same user (`nginx` for nginx.org mainline, `www-data` for the distribution package). A mismatch means `listen.owner`/`listen.group` in `/etc/php/8.5/fpm/pool.d/openhosting.conf` are stale — re-run `sudo bash install.sh --update` (it derives them from `/etc/nginx/nginx.conf`), then `systemctl restart php8.5-fpm`. Also check `journalctl -u php8.5-fpm -n 100` and `/var/log/openhosting/panel-error.log`. To repair by hand: `sudo sed -i 's/^listen.owner = .*/listen.owner = nginx/; s/^listen.group = .*/listen.group = nginx/' /etc/php/8.5/fpm/pool.d/openhosting.conf && sudo systemctl restart php8.5-fpm`, then `sudo -u nginx test -w /run/php/openhosting.sock && echo ok` |
 | Installer stops at `nginx.service is not active, cannot reload` | The unit was installed but never started (suppressed package auto-start, or a service an operator had stopped), and `systemctl reload` refuses to reload a stopped unit. The installer now uses `enable --now` plus start-or-reload and prints the journal tail on failure; on an older copy run `sudo systemctl start nginx` and `sudo bash install.sh --update` |
 | `nginx -t` fails after a site change | Check `/var/log/openhosting/panel-error.log`; the panel rolls the vhost back automatically |
 | HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |
