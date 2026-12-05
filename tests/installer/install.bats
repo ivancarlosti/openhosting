@@ -347,3 +347,83 @@ teardown() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"Not synchronised"* ]]
 }
+
+@test "reload_or_start reloads a unit that is already running" {
+  systemctl() {
+    [[ "$1" == "is-active" ]] && return 0
+    printf '%s\n' "$*" >>"${BATS_TEST_TMPDIR}/calls"
+  }
+  run reload_or_start nginx
+  [ "$status" -eq 0 ]
+  [ "$(cat "${BATS_TEST_TMPDIR}/calls")" = "reload nginx" ]
+  [[ "$output" != *"starting it"* ]]
+}
+
+@test "reload_or_start starts a unit that is down instead of reloading it" {
+  systemctl() {
+    case "$1" in
+      is-active) [[ -f "${BATS_TEST_TMPDIR}/started" ]] ;;
+      start) touch "${BATS_TEST_TMPDIR}/started"
+        printf '%s\n' "$*" >>"${BATS_TEST_TMPDIR}/calls" ;;
+      *) printf '%s\n' "$*" >>"${BATS_TEST_TMPDIR}/calls" ;;
+    esac
+  }
+  info() { printf 'INFO: %s\n' "$*"; }
+  run reload_or_start nginx
+  [ "$status" -eq 0 ]
+  # "nginx.service is not active, cannot reload." must never be the path taken.
+  [ "$(cat "${BATS_TEST_TMPDIR}/calls")" = "start nginx" ]
+  [[ "$output" == *"not running; starting it"* ]]
+}
+
+@test "reload_or_start dies with the unit journal when the start fails" {
+  systemctl() {
+    case "$1" in
+      is-active) return 1 ;;
+      start) return 1 ;;
+    esac
+  }
+  journalctl() { printf '%s\n' 'nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)'; }
+  run reload_or_start nginx
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"could not be started"* ]]
+  [[ "$output" == *"Address already in use"* ]]
+}
+
+@test "reload_or_start dies when the unit is still inactive afterwards" {
+  # start reports success but the unit never comes up (e.g. it crashes again).
+  systemctl() {
+    case "$1" in
+      is-active) return 1 ;;
+      start) return 0 ;;
+    esac
+  }
+  run reload_or_start nginx
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not active after the reload/start attempt"* ]]
+}
+
+@test "reload_or_start only logs the decision in dry-run mode" {
+  export OH_DRY_RUN=1
+  systemctl() {
+    printf 'UNEXPECTED %s\n' "$*" >>"${BATS_TEST_TMPDIR}/calls"
+    return 1
+  }
+  run reload_or_start nginx
+  [ "$status" -eq 0 ]
+  [ ! -f "${BATS_TEST_TMPDIR}/calls" ]
+  [[ "$output" == *"otherwise start it"* ]]
+}
+
+@test "configure_nginx never reloads a stopped nginx" {
+  body="$(declare -f configure_nginx)"
+  grep -q 'nginx -t' <<<"$body"
+  grep -q 'reload_or_start nginx' <<<"$body"
+  ! grep -q 'systemctl reload nginx' <<<"$body"
+}
+
+@test "install_nginx enables and starts nginx instead of trusting apt" {
+  body="$(declare -f install_nginx)"
+  grep -q 'systemctl enable nginx' <<<"$body"
+  grep -q 'reload_or_start nginx' <<<"$body"
+}

@@ -52,6 +52,12 @@ Ports: MariaDB `13306`, Valkey `16379`.
 - `python3-systemd` is part of the base packages and chrony is enabled
 - `assert_time_sync` warns (without failing) on a missing `chronyc` and on a
   clock that is not synchronised
+- `reload_or_start` reloads a running unit, starts a stopped one (the
+  `nginx.service is not active, cannot reload` regression), dies with the unit
+  journal when the start fails, and only logs in `--dry-run`
+- `configure_nginx` never contains a bare `systemctl reload nginx`, and
+  `install_nginx` enables nginx and starts it through `reload_or_start` instead
+  of trusting apt's package auto-start
 - `--panel-port`, `--dry-run`, `--no-swap` and friends are parsed correctly
 
 ## Dashboard domain tests

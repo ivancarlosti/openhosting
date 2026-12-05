@@ -57,6 +57,9 @@ fallback engine.
 5. Panel PHP-FPM pool on `/run/php/openhosting.sock`, nginx vhost on the panel
    port, HTTP/3 catch-all server, sudoers allowlist, UFW rules (including
    `443/udp`), the fail2ban `sshd` jail in `/etc/fail2ban/jail.local`, cron jobs.
+   nginx is enabled and started through `reload_or_start` (never left to the
+   package auto-start), then reloaded once the panel vhost exists, so a host
+   where services are not started by `apt` still ends up serving.
 6. Migrations, `nginx -t`, MariaDB connectivity check, `fail2ban-client -t`,
    an HTTPS probe of the panel and a chrony clock check, then the URL and next
    steps.
@@ -126,6 +129,7 @@ This is safe to run repeatedly. It adds a new release under
 | --- | --- |
 | `SQLSTATE[HY000] [1130] Host '127.0.0.1' is not allowed to connect` (or `[1045] Access denied for user 'openhosting'@'127.0.0.1'`) | The panel database account is missing its loopback TCP grant. Re-run the installer (`sudo bash install.sh` or `sudo bash install.sh --update`); it reconciles `'openhosting'@'localhost'` and `'openhosting'@'127.0.0.1'` from `/etc/openhosting/secrets/db-panel.cnf` |
 | `Panel returned HTTP 502` | `systemctl status php8.5-fpm`, then `journalctl -u php8.5-fpm -n 100` |
+| Installer stops at `nginx.service is not active, cannot reload` | The unit was installed but never started (suppressed package auto-start, or a service an operator had stopped), and `systemctl reload` refuses to reload a stopped unit. The installer now uses `enable --now` plus start-or-reload and prints the journal tail on failure; on an older copy run `sudo systemctl start nginx` and `sudo bash install.sh --update` |
 | `nginx -t` fails after a site change | Check `/var/log/openhosting/panel-error.log`; the panel rolls the vhost back automatically |
 | HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |
 | Installer aborts on port 443 | `ss -ltnp 'sport = :443'` |

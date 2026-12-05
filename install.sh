@@ -93,6 +93,44 @@ oh_run() {
   "$@"
 }
 
+# Copies the tail of a unit's journal into the installer output and the install
+# log, so a service that refuses to start explains itself instead of only
+# bumping the exit code.
+log_unit_failure() {
+  local unit="$1" line
+  command -v journalctl >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    log "  ${line}"
+  done < <(journalctl -u "$unit" --no-pager -n 20 2>/dev/null || true)
+}
+
+# Reloads a unit that is already running and starts it otherwise. `systemctl
+# reload` exits non-zero on a stopped unit ("nginx.service is not active,
+# cannot reload."), which used to abort the install whenever apt, policy-rc.d
+# or an operator had left nginx down. `restart` is deliberately not used: a
+# reload keeps live sites serving during --update.
+reload_or_start() {
+  local unit="$1"
+  if is_dry_run; then
+    log "DRY-RUN: reload ${unit} if it is running, otherwise start it"
+    return 0
+  fi
+  if systemctl is-active --quiet "$unit"; then
+    if ! oh_run systemctl reload "$unit"; then
+      log_unit_failure "$unit"
+      die "Unit ${unit} is running but could not be reloaded; see journalctl -u ${unit}."
+    fi
+  else
+    info "Unit ${unit} is not running; starting it"
+    if ! oh_run systemctl start "$unit"; then
+      log_unit_failure "$unit"
+      die "Unit ${unit} could not be started; see journalctl -u ${unit} and ${OH_LOG_FILE}."
+    fi
+  fi
+  systemctl is-active --quiet "$unit" \
+    || die "Unit ${unit} is not active after the reload/start attempt; see journalctl -u ${unit}."
+}
+
 
 usage() {
   cat <<'EOF'
@@ -546,7 +584,12 @@ install_nginx() {
   if ! is_dry_run && ! nginx_has_http3; then
     die "The installed nginx does not provide --with-http_v3_module. Rerun with --nginx=nginx.org."
   fi
+  # Start it here as well: package auto-start is suppressed on some hosts
+  # (policy-rc.d, images built with services disabled) and nginx was the only
+  # service the installer left entirely to apt. reload_or_start() prints the
+  # unit journal when it refuses to come up.
   oh_run systemctl enable nginx
+  reload_or_start nginx
   mark_done nginx
 }
 
@@ -1186,7 +1229,7 @@ configure_nginx() {
   fi
   nginx -t
   oh_run systemctl enable nginx
-  oh_run systemctl reload nginx
+  reload_or_start nginx
   mark_done nginx-config
 }
 
