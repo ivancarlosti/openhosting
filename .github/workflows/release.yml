@@ -13,7 +13,12 @@ jobs:
     name: Build release artefacts
     runs-on: ubuntu-24.04
     steps:
+      # The repository is SHA-256, and GitHub cannot resolve a fetch by commit
+      # SHA, so the shallow default fails with "couldn't find remote ref";
+      # fetching every branch lets checkout resolve the branch ref instead.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build source archive
         run: |

@@ -18,7 +18,12 @@ jobs:
     name: shellcheck
     runs-on: ubuntu-24.04
     steps:
+      # The repository is SHA-256, and GitHub cannot resolve a fetch by commit
+      # SHA, so the shallow default fails with "couldn't find remote ref";
+      # fetching every branch lets checkout resolve the branch ref instead.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Lint install.sh
         run: docker run --rm -v "$PWD:/mnt" koalaman/shellcheck:stable /mnt/install.sh
 
@@ -26,7 +31,12 @@ jobs:
     name: actionlint
     runs-on: ubuntu-24.04
     steps:
+      # The repository is SHA-256, and GitHub cannot resolve a fetch by commit
+      # SHA, so the shallow default fails with "couldn't find remote ref";
+      # fetching every branch lets checkout resolve the branch ref instead.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Lint workflows
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
 
@@ -34,7 +44,12 @@ jobs:
     name: bats (installer)
     runs-on: ubuntu-24.04
     steps:
+      # The repository is SHA-256, and GitHub cannot resolve a fetch by commit
+      # SHA, so the shallow default fails with "couldn't find remote ref";
+      # fetching every branch lets checkout resolve the branch ref instead.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Run installer tests
         run: docker run --rm -v "$PWD:/mnt" -w /mnt bats/bats:latest tests/installer
 
@@ -42,7 +57,12 @@ jobs:
     name: php 8.5 (style, static analysis, unit tests)
     runs-on: ubuntu-24.04
     steps:
+      # The repository is SHA-256, and GitHub cannot resolve a fetch by commit
+      # SHA, so the shallow default fails with "couldn't find remote ref";
+      # fetching every branch lets checkout resolve the branch ref instead.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Build test image
         run: docker build -t openhosting/app:ci .
       - name: composer check

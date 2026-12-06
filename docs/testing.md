@@ -209,6 +209,15 @@ docker run --rm nginx:mainline nginx -V 2>&1 | grep http_v3
 JavaScript (CodeQL has no PHP support). `dependabot.yml` keeps Composer,
 GitHub Actions and the Docker base image current.
 
+Every checkout passes `fetch-depth: 0` on purpose: the repository is a SHA-256
+object-format one, and GitHub cannot serve a fetch by commit SHA there, so the
+default shallow checkout of a push run dies with
+`fatal: couldn't find remote ref <sha>` before any job starts. Fetching every
+branch lets `actions/checkout` resolve `refs/remotes/origin/<branch>` instead.
+A pull-request run is still checked out by SHA (`refs/pull/<n>/merge`), so it
+fails the same way; validate a branch with `gh workflow run` on a temporary
+workflow, or locally with `composer check`, until the repository is migrated.
+
 ## Panel smoke test without a VM
 
 The whole sign-in flow can be driven against a real MariaDB and `php -S`, without
