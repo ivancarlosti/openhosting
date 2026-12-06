@@ -50,7 +50,9 @@ final class SiteDeleteCommand extends AbstractSiteCommand
 
             $io->section(sprintf('Deleting %s', $site->domain));
             $io->listing([
-                sprintf('Vhost and PHP %s pool of %s', $site->phpVersion, $site->domain),
+                $site->isPhp()
+                    ? sprintf('Vhost and PHP %s pool of %s', $site->phpVersion ?? '(unset)', $site->domain)
+                    : sprintf('Vhost and application unit of %s', $site->domain),
                 sprintf('The nginx link that serves %s', $site->domain),
                 $deleteSiteUser
                     ? sprintf('The site user "%s" and the files it owns under /home/%s', $site->siteUser, $site->siteUser)

@@ -665,7 +665,7 @@ install_base_packages() {
     curl wget sudo cron nano fail2ban python3-systemd python3-pyinotify
     nftables iptables putty-tools gnupg
     ca-certificates lsb-release unzip chrony locales-all ufw rclone git acl
-    rsync openssl iproute2 logrotate certbot
+    rsync openssl iproute2 logrotate certbot zstd
   )
   info "Installing base packages"
   apt_install "${packages[@]}"
@@ -700,7 +700,48 @@ install_php_versions() {
   apt_install "${requested[@]}"
   command -v "php${OH_PHP_CLI}" >/dev/null 2>&1 \
     || die "PHP ${OH_PHP_CLI} CLI was not installed; it is required by the OpenHosting panel."
+  configure_php_fpm_graceful
   mark_done php
+}
+
+# PHP-FPM's master kills in-flight requests on a reload when
+# process_control_timeout is 0 (the shipped default). A site:add:php, a PHP
+# version switch or a pool change would therefore answer a live request with
+# 502 - including the panel request that is running the CLI when it changes a
+# PHP 8.5 pool. Ten seconds is long enough for a normal request to finish and
+# restores the graceful-reload contract every control panel needs.
+configure_php_fpm_graceful() {
+  local version conf
+  for version in $(php_versions); do
+    conf="/etc/php/${version}/fpm/php-fpm.conf"
+    if is_dry_run; then
+      log "DRY-RUN: set process_control_timeout = 10s in ${conf}"
+      continue
+    fi
+    [[ -f "$conf" ]] || continue
+    if grep -qE '^[[:space:]]*process_control_timeout[[:space:]]*=' "$conf"; then
+      sed -i 's/^[[:space:]]*process_control_timeout[[:space:]]*=.*/process_control_timeout = 10s/' "$conf"
+    elif grep -qE '^[[:space:]]*;process_control_timeout[[:space:]]*=' "$conf"; then
+      sed -i 's/^[[:space:]]*;process_control_timeout[[:space:]]*=.*/process_control_timeout = 10s/' "$conf"
+    else
+      sed -i '/^\[global\]/a process_control_timeout = 10s' "$conf"
+    fi
+    # Every site version must be running before a site is attached to it: a
+    # pool write only reloads the service, and "systemctl reload" refuses an
+    # inactive unit. apt's auto-start is suppressed on some hosts, so start and
+    # enable each version explicitly.
+    systemctl enable "php${version}-fpm" >/dev/null 2>&1 || true
+    if ! systemctl is-active --quiet "php${version}-fpm"; then
+      systemctl start "php${version}-fpm" >/dev/null 2>&1 || true
+    elif [[ "$OH_UPDATE" == "1" ]]; then
+      # Reload is graceful; the new signal handling takes effect on the next
+      # natural restart but no live site is interrupted by the update itself.
+      systemctl reload "php${version}-fpm" >/dev/null 2>&1 || true
+    else
+      systemctl restart "php${version}-fpm" >/dev/null 2>&1 || true
+    fi
+  done
+  ok "PHP-FPM reloads are graceful (process_control_timeout = 10s)"
 }
 
 install_nginx() {
@@ -1288,6 +1329,7 @@ configure_panel_fpm() {
   read -r worker_user worker_group <<<"$(nginx_worker_account)"
   if is_dry_run; then
     log "DRY-RUN: write ${pool_dir}/openhosting.conf (socket ${worker_user}:${worker_group} 0660)"
+    log "DRY-RUN: write /etc/systemd/system/php${OH_PHP_CLI}-fpm.service.d/openhosting.conf (ProtectSystem=no)"
     return 0
   fi
   [[ -d "$pool_dir" ]] || die "PHP-FPM pool directory ${pool_dir} is missing; PHP ${OH_PHP_CLI} FPM was not installed."
@@ -1321,6 +1363,21 @@ configure_panel_fpm() {
     'php_admin_value[expose_php] = Off' \
     "php_admin_value[open_basedir] = ${OH_APP_DIR}:${OH_HOME}:/tmp:/usr/share/php" \
     | write_file "${pool_dir}/openhosting.conf" 0644
+  # Sury's php-fpm unit ships ProtectSystem=full, which mounts /etc read-only
+  # inside the service's mount namespace. The panel deliberately reaches root
+  # through sudo ohctl, and that child inherits the namespace: useradd, nginx
+  # vhost writes and php-fpm pool writes all fail with EROFS ("useradd: cannot
+  # lock /etc/passwd") even though the panel is allowed to run them. The panel
+  # holds root capability by design, so the sandbox cannot apply to it; site
+  # pools still run as unprivileged users and file permissions remain enforced.
+  install -d -m 0755 "/etc/systemd/system/php${OH_PHP_CLI}-fpm.service.d"
+  printf '%s\n' \
+    '[Service]' \
+    '# Managed by OpenHosting: the panel runs in this FPM service and needs' \
+    '# sudo ohctl to write /etc (users, nginx vhosts, PHP-FPM pools).' \
+    'ProtectSystem=no' \
+    | write_file "/etc/systemd/system/php${OH_PHP_CLI}-fpm.service.d/openhosting.conf" 0644
+  oh_run systemctl daemon-reload
   oh_run systemctl enable "php${OH_PHP_CLI}-fpm"
   oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
   # A wrong owner is invisible to "nginx -t", to systemctl and to the pool log;
@@ -1955,7 +2012,7 @@ verify_installation() {
   if nginx_has_http3; then
     ok "nginx $(nginx_version) supports HTTP/3 (QUIC on 443/udp)"
   else
-    warn "nginx does not support HTTP/3; run 'ohctl site:set:http3' after switching to nginx.org"
+    warn "nginx does not support HTTP/3; switch to nginx.org, then run 'ohctl site:update:php --domain=<domain> --http3' for each site"
   fi
   assert_time_sync
   mark_done verified

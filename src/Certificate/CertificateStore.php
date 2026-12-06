@@ -65,15 +65,13 @@ final class CertificateStore
     public function ensureDirectories(): void
     {
         foreach ([[$this->directory, 0700], [$this->challengeDirectory(), 0755]] as [$path, $mode]) {
-            if (is_dir($path)) {
-                continue;
-            }
-
-            if (!@mkdir($path, $mode, true) && !is_dir($path)) {
+            if (!is_dir($path) && !@mkdir($path, $mode, true) && !is_dir($path)) {
                 throw new RuntimeException(sprintf('Unable to create directory "%s".', $path));
             }
 
-            chmod($path, $mode);
+            // Repair the mode on an existing directory too: a hand-created
+            // webroot with 0777 would otherwise stay world-writable forever.
+            @chmod($path, $mode);
         }
     }
 
@@ -93,6 +91,9 @@ final class CertificateStore
             $this->openssl, 'req', '-x509', '-nodes', '-newkey', 'rsa:2048',
             '-sha256', '-days', (string) $days,
             '-subj', sprintf('/CN=%s/O=OpenHosting placeholder', $domain),
+            // Modern clients ignore CN and require a subjectAltName; without
+            // it even "accept the warning" flows behave inconsistently.
+            '-addext', 'subjectAltName=DNS:' . $domain,
             '-keyout', $key,
             '-out', $certificate,
         ]);

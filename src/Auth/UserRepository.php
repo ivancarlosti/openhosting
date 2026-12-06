@@ -59,6 +59,49 @@ final class UserRepository implements UserStore
         return self::first($statement->fetch());
     }
 
+    /**
+     * @return list<User>
+     */
+    public function all(): array
+    {
+        $statement = $this->pdo->query('SELECT ' . self::COLUMNS . ' FROM users ORDER BY username');
+        $users = [];
+
+        foreach ($statement === false ? [] : $statement->fetchAll() as $row) {
+            if (is_array($row)) {
+                $users[] = User::fromRow($row);
+            }
+        }
+
+        return $users;
+    }
+
+    public function countAdmins(): int
+    {
+        $statement = $this->pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active'");
+        $count = $statement === false ? 0 : $statement->fetchColumn();
+
+        return is_numeric($count) ? (int) $count : 0;
+    }
+
+    public function delete(int $id): void
+    {
+        $statement = $this->pdo->prepare('DELETE FROM users WHERE id = :id');
+        $statement->execute(['id' => $id]);
+    }
+
+    public function setRole(int $id, string $role): void
+    {
+        $statement = $this->pdo->prepare('UPDATE users SET role = :role WHERE id = :id');
+        $statement->execute(['role' => $role, 'id' => $id]);
+    }
+
+    public function setStatus(int $id, string $status): void
+    {
+        $statement = $this->pdo->prepare('UPDATE users SET status = :status WHERE id = :id');
+        $statement->execute(['status' => $status, 'id' => $id]);
+    }
+
     public function create(string $username, string $email, string $passwordHash, string $role): User
     {
         $statement = $this->pdo->prepare(

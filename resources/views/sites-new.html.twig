@@ -2,40 +2,43 @@
 
 {% block content %}
     <h1>New site</h1>
-    <p class="lede">Choose the kind of site to add. Only PHP sites are part of this release.</p>
+    <p class="lede">Choose the kind of site to add. Every type gets its own Linux user, home directory and nginx vhost with HTTP/3.</p>
 
     <section class="cards">
         <article class="card">
             <h2>PHP site</h2>
-            <p class="lede">
-                nginx vhost with HTTP/3, its own PHP-FPM pool and a locked-by-default
-                Linux user for SFTP/SSH uploads.
-            </p>
+            <p class="lede">A PHP-FPM pool running as the site user, with a locked-by-default Linux account for SFTP/SSH uploads.</p>
             <p><a class="button" href="/sites/new/php">Create a PHP site</a></p>
         </article>
 
-        <article class="card card-muted">
+        <article class="card">
+            <h2>WordPress</h2>
+            <p class="lede">A PHP site with WordPress hardening; add a database from the site page afterwards.</p>
+            <p><a class="button" href="/sites/new/wordpress">Create a WordPress site</a></p>
+        </article>
+
+        <article class="card">
+            <h2>Static site</h2>
+            <p class="lede">HTML, assets and SPAs served directly by nginx. No PHP or application process.</p>
+            <p><a class="button" href="/sites/new/static">Create a static site</a></p>
+        </article>
+
+        <article class="card">
             <h2>Node.js site</h2>
-            <p class="lede">
-                Not in this release yet. Until it lands, run the process under
-                systemd and point a reverse proxy vhost at it.
-            </p>
+            <p class="lede">A systemd-supervised Node.js process on a loopback port, proxied by nginx.</p>
+            <p><a class="button" href="/sites/new/nodejs">Create a Node.js site</a></p>
         </article>
 
-        <article class="card card-muted">
+        <article class="card">
             <h2>Python site</h2>
-            <p class="lede">
-                Not in this release yet. A WSGI/ASGI process behind a reverse proxy
-                vhost is the manual route.
-            </p>
+            <p class="lede">A systemd-supervised Python process (WSGI/ASGI server or any app) proxied by nginx.</p>
+            <p><a class="button" href="/sites/new/python">Create a Python site</a></p>
         </article>
 
-        <article class="card card-muted">
+        <article class="card">
             <h2>Reverse proxy</h2>
-            <p class="lede">
-                Not in this release yet. The vhost templates are already in
-                <code>resources/vhosts</code>.
-            </p>
+            <p class="lede">Point a domain at another HTTP server: a container, a remote service or a process outside OpenHosting.</p>
+            <p><a class="button" href="/sites/new/reverse-proxy">Create a reverse proxy</a></p>
         </article>
     </section>
 

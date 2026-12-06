@@ -6,36 +6,46 @@ Cloudflare R2, Google Drive, SFTP, WebDAV, …).
 
 ## Configuration
 
-rclone reads `/root/.config/rclone/rclone.conf`. The panel writes presets and
-custom remotes into that file through `ohctl`; the panel itself never sees the
-credentials.
+rclone reads `/root/.config/rclone/rclone.conf`. OpenHosting stores only the
+remote name, path, schedule and retention; the credentials never enter the
+panel database and the panel never sees them.
 
 ```bash
-sudo rclone config          # interactive, for custom remotes
-sudo ohctl backup:test      # verifies every enabled target
+sudo rclone config                                    # create/preset remotes
+sudo ohctl backup:target:add --name=s3 --provider=s3 \
+  --remote=s3 --path=openhosting --schedule='0 4 * * *' --retention-days=7
+sudo ohctl backup:test                                # verifies every target
 ```
 
 ## What a site backup contains
 
-1. `tar.zst` of `/home/<site-user>/htdocs` excluding `.ssh`, `logs`, `tmp`,
-   `backups`, `node_modules`, `.git` and `vendor`.
-2. The rendered vhost from `/etc/nginx/sites-enabled/<domain>.conf`.
+1. `tar.zst` of `/home/<site-user>/htdocs/<domain>` excluding `.ssh`, `logs`,
+   `tmp`, `backups`, `node_modules`, `.git` and `vendor`.
+2. A copy of the vhost from `/etc/nginx/sites-available/<domain>.conf`.
 3. A logical MariaDB dump of every database attached to the site
-   (`mysqldump --single-transaction --quick --routines`).
-4. `manifest.json` with the panel version, PHP version and creation timestamp.
+   (`mariadb-dump --single-transaction --quick --routines`).
+4. `manifest.json` with the domain, site user, panel version and creation
+   timestamp.
 
 ## Layout on the remote
 
 ```
 <remote>:<path>/openhosting/<domain>/<YYYY>/<MM>/<DD>/backup-<domain>-<timestamp>.tar.zst
-<remote>:<path>/openhosting/<domain>/<YYYY>/<MM>/<DD>/backup-<domain>-<timestamp>.tar.zst.sha256
+<remote>:<path>/openhosting/<domain>/<YYYY>/<MM>/<DD>/config/<domain>.conf
+<remote>:<path>/openhosting/<domain>/<YYYY>/<MM>/<DD>/database/<name>.sql
+<remote>:<path>/openhosting/<domain>/<YYYY>/<MM>/<DD>/manifest.json
 ```
+
+The archive is built in `/var/lib/openhosting/backups/tmp` (0700) and removed
+after the upload, so a failed transfer never leaves a half-written archive on
+the destination.
 
 ## Retention
 
 `backup_targets.retention_days` defaults to 7. After a successful upload,
-`backup:run` deletes daily archives older than the retention window on the
-remote, then prunes `backup_runs` rows older than 90 days.
+`backup:run` runs `rclone delete` with `--min-age` on
+`<remote>:<path>/openhosting/<domain>`, and prunes `backup_runs` rows older than
+90 days.
 
 ## Scheduling
 
@@ -46,9 +56,8 @@ The installer adds `/etc/cron.d/openhosting`:
 30 4 * * * root /usr/local/bin/ohctl backup:run --scheduled
 ```
 
-Per-target schedules stored in `backup_targets.schedule` take precedence for
-external targets; `--scheduled` only runs targets whose cron expression matches
-the current time.
+`backup:run --scheduled` only runs targets whose `backup_targets.schedule` cron
+expression matches the current minute.
 
 ## Restore
 
@@ -57,12 +66,12 @@ the current time.
 sudo rclone copy <remote>:<path>/openhosting/example.com/2026/12/05/backup-example.com-20261205T043000.tar.zst /root/restore/
 sudo tar -I zstd -xf /root/restore/backup-example.com-*.tar.zst -C /root/restore/
 
-# restore files
-sudo rsync -a --delete /root/restore/htdocs/ /home/example-com/htdocs/example.com/
+# restore files (the archive contains htdocs/<domain>)
+sudo rsync -a --delete /root/restore/htdocs/example.com/ /home/example-com/htdocs/example.com/
 sudo chown -R example-com:example-com /home/example-com/htdocs/example.com
 
-# restore the database
+# restore the databases (the site directory has database/<name>.sql)
 sudo mariadb --defaults-file=/etc/openhosting/secrets/db-root.cnf example_com_db < /root/restore/database/example_com_db.sql
 ```
 
-The panel exposes the same flow in *Site → Backups* once phase 4 lands.
+The CLI is the current interface; a *Site → Backups* panel card is planned.

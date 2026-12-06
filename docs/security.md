@@ -17,9 +17,11 @@ The file is validated with `visudo -cf` during installation.
 
 ### The panel-to-root surface
 
-The panel's only privileged capability is the `/sites` screens, and they map
-onto five commands — nothing else. `src/System/SudoOhctl` is the single place
-that runs `sudo`:
+The panel's privileged capability is the `/sites` screens and their database,
+TLS and cron cards. They map onto `site:add:*`, `site:update:php`,
+`site:suspend`, `site:resume`, `site:delete`, `db:add`, `db:delete`,
+`site:ssl:install`, `cron:add` and `cron:delete` — nothing else.
+`src/System/SudoOhctl` is the single place that runs `sudo`:
 
 ```
 /usr/bin/sudo -n -- /usr/local/bin/ohctl site:suspend --domain=example.com
@@ -38,10 +40,13 @@ that runs `sudo`:
 - **240 s timeout**, below the panel pool's `fastcgi_read_timeout`. Exit `124`
   is rendered as "it may be half done: check `nginx -t`, the php-fpm pools and
   the site user" — a timed-out provisioning is never reported as success.
-- **Stdin only** for the site-user password: the panel passes
-  `--site-user-password-stdin` and writes `password + "\n"` to the process's
-  stdin, so the value never appears in `/proc/<pid>/cmdline` and is never stored
-  in the panel database or in a session.
+- **Stdin only** for the site-user and database passwords: the panel passes
+  `--site-user-password-stdin`/`--password-stdin` and writes
+  `password + "\n"` to the process's stdin, so the value never appears in
+  `/proc/<pid>/cmdline`. Site-user passwords are never stored; database
+  passwords are stored encrypted with AES-256-GCM under `APP_KEY`.
+- **Per-site cron jobs** always run as the site's Linux account, never root, and
+  the generated `/etc/cron.d` file name contains no dot.
 - **Role gate and CSRF.** Every `/sites` route requires a signed-in `admin` or
   `site-manager` (a `user` gets `403`), and every mutation requires the session's
   CSRF token (`400` otherwise). Reads and writes are separated by method: the
@@ -277,8 +282,8 @@ persist changes by editing its own configuration.
 
 Every privileged action writes an `events` row: actor, type, severity, message,
 JSON context and client IP. Destructive operations (site deletion, database
-deletion, user deletion) additionally require a typed domain or user name in the
-UI and `--force` plus explicit `--dropDatabases` in the CLI.
+deletion, cron deletion, user deletion) require a typed confirmation or an
+explicit `--force` in the CLI.
 
 The panel records `site.add`, `site.update`, `site.suspend`, `site.resume` and
 `site.delete` (`site.add.failed` as a `warning`) with `user_id` and the client

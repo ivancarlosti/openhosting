@@ -27,13 +27,26 @@ final class SiteSummary
         public readonly string $domain,
         public readonly string $siteUser,
         public readonly string $siteType = 'php',
-        public readonly string $phpVersion = DomainValidator::DEFAULT_PHP,
+        public readonly ?string $phpVersion = DomainValidator::DEFAULT_PHP,
         public readonly string $rootDirectory = DomainValidator::DEFAULT_ROOT_DIRECTORY,
         public readonly ?int $phpFpmPort = null,
         public readonly bool $http3 = true,
         public readonly string $status = self::STATUS_ACTIVE,
         public readonly ?string $createdAt = null,
+        public readonly ?int $appPort = null,
+        public readonly ?string $appCommand = null,
+        public readonly ?string $reverseProxyUrl = null,
     ) {
+    }
+
+    public function isPhp(): bool
+    {
+        return $this->siteType === 'php' || $this->siteType === 'wordpress';
+    }
+
+    public function isApplication(): bool
+    {
+        return $this->siteType === 'nodejs' || $this->siteType === 'python';
     }
 
     public function isActive(): bool
@@ -69,14 +82,17 @@ final class SiteSummary
      *     domain: string,
      *     site_user: string,
      *     site_type: string,
-     *     php_version: string,
+     *     php_version: string|null,
      *     root_directory: string,
      *     php_fpm_port: int|null,
      *     http3: bool,
      *     status: string,
      *     document_root: string,
      *     url: string,
-     *     created_at: string|null
+     *     created_at: string|null,
+     *     app_port: int|null,
+     *     app_command: string|null,
+     *     reverse_proxy_url: string|null
      * }
      */
     public function toContext(string $homeBase = '/home'): array
@@ -93,6 +109,9 @@ final class SiteSummary
             'document_root' => $this->documentRoot($homeBase),
             'url' => $this->url(),
             'created_at' => $this->createdAt,
+            'app_port' => $this->appPort,
+            'app_command' => $this->appCommand,
+            'reverse_proxy_url' => $this->reverseProxyUrl,
         ];
     }
 }

@@ -6,6 +6,7 @@
     <p class="lede">
         <a href="{{ site.url }}" rel="noreferrer noopener">{{ site.url }}</a>
         <span class="state state-{{ site.status }}">{{ site.status }}</span>
+        <span class="state">{{ site.site_type }}</span>
     </p>
 
     {% if credentials is defined and credentials is not null %}
@@ -17,6 +18,18 @@
                 add an SSH key and forget it.
             </p>
             <p><code class="secret">{{ credentials.password ?? '(not set - the account is locked)' }}</code></p>
+        </section>
+    {% endif %}
+
+    {% if database_credentials is defined and database_credentials is not null %}
+        <section class="card card-accent">
+            <h2>Database credentials</h2>
+            <p class="lede">Copy the password now: the panel stores it encrypted and shows it again only through the CLI.</p>
+            <dl>
+                <dt>Database</dt><dd><code>{{ database_credentials.name }}</code></dd>
+                <dt>User</dt><dd><code>{{ database_credentials.username }}</code></dd>
+                <dt>Password</dt><dd><code class="secret">{{ database_credentials.password }}</code></dd>
+            </dl>
         </section>
     {% endif %}
 
@@ -32,14 +45,26 @@
         <article class="card">
             <h2>Site</h2>
             <dl>
+                <dt>Type</dt>
+                <dd>{{ site.site_type }}</dd>
                 <dt>Site user</dt>
                 <dd><code>{{ site.site_user }}</code></dd>
                 <dt>Document root</dt>
                 <dd><code>{{ site.document_root }}</code></dd>
-                <dt>PHP</dt>
-                <dd>{{ site.php_version }}</dd>
-                <dt>PHP-FPM pool</dt>
-                <dd>{{ site.php_fpm_port is null ? 'not stored' : '127.0.0.1:' ~ site.php_fpm_port }}</dd>
+                {% if site.site_type == 'php' or site.site_type == 'wordpress' %}
+                    <dt>PHP</dt>
+                    <dd>{{ site.php_version ?? '(not stored)' }}</dd>
+                    <dt>PHP-FPM pool</dt>
+                    <dd>{{ site.php_fpm_port is null ? 'not stored' : '127.0.0.1:' ~ site.php_fpm_port }}</dd>
+                {% elseif site.site_type == 'nodejs' or site.site_type == 'python' %}
+                    <dt>Application</dt>
+                    <dd><code>{{ site.app_command ?? '(not stored)' }}</code></dd>
+                    <dt>Port</dt>
+                    <dd>{{ site.app_port is null ? 'not stored' : '127.0.0.1:' ~ site.app_port }}</dd>
+                {% elseif site.site_type == 'reverse-proxy' %}
+                    <dt>Upstream</dt>
+                    <dd><code>{{ site.reverse_proxy_url ?? '(not stored)' }}</code></dd>
+                {% endif %}
                 <dt>HTTP/3</dt>
                 <dd>{{ site.http3 ? 'enabled' : 'disabled' }}</dd>
                 <dt>Status</dt>
@@ -56,29 +81,131 @@
             {% endif %}
         </article>
 
+        {% if site.site_type == 'php' or site.site_type == 'wordpress' %}
+            <article class="card">
+                <h2>Settings</h2>
+                <form method="post" action="/sites/{{ site.domain }}/update">
+                    <input type="hidden" name="_token" value="{{ csrf }}">
+
+                    <label for="php">PHP version</label>
+                    <select id="php" name="php">
+                        {% for version in php_versions %}
+                            <option value="{{ version }}"{% if version == site.php_version %} selected{% endif %}>PHP {{ version }}</option>
+                        {% endfor %}
+                    </select>
+
+                    <label for="root_directory">Document root</label>
+                    <input id="root_directory" name="root_directory" type="text" value="{{ site.root_directory }}">
+
+                    <label class="check" for="http3">
+                        <input id="http3" name="http3" type="checkbox" value="1"{% if site.http3 %} checked{% endif %}>
+                        Serve HTTP/3
+                    </label>
+
+                    <button type="submit">Save changes</button>
+                </form>
+                <p class="hint">A change rewrites the pool and the vhost, reloads PHP-FPM and nginx, and rolls back on failure.</p>
+            </article>
+        {% else %}
+            <article class="card">
+                <h2>Settings</h2>
+                <p class="lede">
+                    This site type is managed by its CLI settings:
+                    <code>ohctl site:delete --domain={{ site.domain }}</code> removes it.
+                    Change a Node.js/Python command in the systemd unit under
+                    <code>/etc/systemd/system</code>, then run <code>systemctl daemon-reload</code> and
+                    <code>systemctl restart openhosting-{{ site.domain }}.service</code>.
+                </p>
+            </article>
+        {% endif %}
+
         <article class="card">
-            <h2>Settings</h2>
-            <form method="post" action="/sites/{{ site.domain }}/update">
-                <input type="hidden" name="_token" value="{{ csrf }}">
-
-                <label for="php">PHP version</label>
-                <select id="php" name="php">
-                    {% for version in php_versions %}
-                        <option value="{{ version }}"{% if version == site.php_version %} selected{% endif %}>PHP {{ version }}</option>
+            <h2>Databases</h2>
+            {% if databases is empty %}
+                <p class="lede">No database is attached to this site.</p>
+            {% else %}
+                <table class="table">
+                    <thead><tr><th scope="col">Database</th><th scope="col">User</th><th scope="col"></th></tr></thead>
+                    <tbody>
+                    {% for database in databases %}
+                        <tr>
+                            <td><code>{{ database.name }}</code></td>
+                            <td><code>{{ database.username ?? '(no user)' }}</code></td>
+                            <td>
+                                <form method="post" action="/sites/{{ site.domain }}/databases-delete">
+                                    <input type="hidden" name="_token" value="{{ csrf }}">
+                                    <input type="hidden" name="database" value="{{ database.name }}">
+                                    <button class="danger" type="submit">Drop</button>
+                                </form>
+                            </td>
+                        </tr>
                     {% endfor %}
-                </select>
+                    </tbody>
+                </table>
+            {% endif %}
 
-                <label for="root_directory">Document root</label>
-                <input id="root_directory" name="root_directory" type="text" value="{{ site.root_directory }}">
-
-                <label class="check" for="http3">
-                    <input id="http3" name="http3" type="checkbox" value="1"{% if site.http3 %} checked{% endif %}>
-                    Serve HTTP/3
-                </label>
-
-                <button type="submit">Save changes</button>
+            <form method="post" action="/sites/{{ site.domain }}/databases">
+                <input type="hidden" name="_token" value="{{ csrf }}">
+                <label for="db_name">New database name</label>
+                <input id="db_name" name="db_name" type="text" placeholder="optional, derived from the domain">
+                <label for="db_user">Database user</label>
+                <input id="db_user" name="db_user" type="text" placeholder="optional, defaults to the database name">
+                <button type="submit">Create database</button>
             </form>
-            <p class="hint">A change rewrites the pool and the vhost, reloads PHP-FPM and nginx, and rolls back on failure.</p>
+            <p class="hint">The password is generated, stored encrypted and shown once after creation.</p>
+        </article>
+
+        <article class="card">
+            <h2>Cron jobs</h2>
+            {% if cron_jobs is empty %}
+                <p class="lede">No cron job runs for this site.</p>
+            {% else %}
+                <table class="table">
+                    <thead><tr><th scope="col">Schedule</th><th scope="col">Command</th><th scope="col"></th></tr></thead>
+                    <tbody>
+                    {% for job in cron_jobs %}
+                        <tr>
+                            <td><code>{{ job.expression }}</code></td>
+                            <td><code>{{ job.command }}</code></td>
+                            <td>
+                                <form method="post" action="/sites/{{ site.domain }}/crons-delete">
+                                    <input type="hidden" name="_token" value="{{ csrf }}">
+                                    <input type="hidden" name="cron_id" value="{{ job.id }}">
+                                    <button class="danger" type="submit">Delete</button>
+                                </form>
+                            </td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            {% endif %}
+
+            <form method="post" action="/sites/{{ site.domain }}/crons">
+                <input type="hidden" name="_token" value="{{ csrf }}">
+                <label for="schedule">Schedule</label>
+                <input id="schedule" name="schedule" type="text" value="0 4 * * *" spellcheck="false">
+                <label for="command">Command</label>
+                <input id="command" name="command" type="text" placeholder="/usr/bin/php cron.php" spellcheck="false">
+                <label for="description">Description</label>
+                <input id="description" name="description" type="text" placeholder="optional label">
+                <button type="submit">Add cron job</button>
+            </form>
+            <p class="hint">Jobs run as <code>{{ site.site_user }}</code> from <code>/etc/cron.d/openhosting-&lt;id&gt;</code>.</p>
+        </article>
+
+        <article class="card">
+            <h2>TLS certificate</h2>
+            <p class="lede">
+                A self-signed placeholder keeps HTTPS working immediately. Request a Let's Encrypt
+                certificate once DNS points here and port 80 is reachable.
+            </p>
+            <form method="post" action="/sites/{{ site.domain }}/ssl">
+                <input type="hidden" name="_token" value="{{ csrf }}">
+                <label for="email">Let's Encrypt e-mail (optional)</label>
+                <input id="email" name="email" type="email" placeholder="you@example.com">
+                <button type="submit">Request / renew certificate</button>
+            </form>
+            <p class="hint">Renewal is automatic through certbot's timer and <code>site:ssl:sync-certificate</code>.</p>
         </article>
 
         <article class="card">
@@ -106,7 +233,7 @@
         <article class="card card-danger">
             <h2>Delete</h2>
             <p class="lede">
-                Removes the vhost, the PHP-FPM pool and the nginx link. This cannot be undone.
+                Removes the vhost, the PHP-FPM pool or application unit and the nginx link. This cannot be undone.
             </p>
             <form method="post" action="/sites/{{ site.domain }}/delete">
                 <input type="hidden" name="_token" value="{{ csrf }}">

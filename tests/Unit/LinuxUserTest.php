@@ -231,6 +231,15 @@ final class LinuxUserTest extends TestCase
         });
     }
 
+    public function testComputesTheOpenSshSha256Fingerprint(): void
+    {
+        self::assertSame(
+            'SHA256:qwHfvcsDzmX/yEfvFjQFkJ2d11oBgwToUzpB0OQCbIA',
+            LinuxUser::fingerprint('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyMaterial operator@laptop'),
+        );
+        self::assertSame('', LinuxUser::fingerprint('not a key'));
+    }
+
     #[DataProvider('publicKeys')]
     public function testRecognisesOpenSshPublicKeys(string $line, bool $expected): void
     {

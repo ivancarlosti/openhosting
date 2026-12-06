@@ -64,6 +64,33 @@ final class Nginx
     }
 
     /**
+     * The account nginx worker processes run as, for ACLs that let a static
+     * site's 0700 home stay private while nginx can still read the document
+     * root. Returns null when neither the configuration nor the host names an
+     * account that exists.
+     */
+    public function workerAccount(): ?string
+    {
+        $configuration = @file_get_contents($this->configurationFile);
+
+        if (is_string($configuration)
+            && preg_match('/^\s*user\s+([A-Za-z0-9_.-]+)/m', $configuration, $matches) === 1
+            && function_exists('posix_getpwnam')
+            && posix_getpwnam($matches[1]) !== false
+        ) {
+            return $matches[1];
+        }
+
+        foreach (['www-data', 'nginx'] as $candidate) {
+            if (function_exists('posix_getpwnam') && posix_getpwnam($candidate) !== false) {
+                return $candidate;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Server version as reported by "nginx -v" ("1.31.1"), or an empty string
      * when nginx is missing.
      */

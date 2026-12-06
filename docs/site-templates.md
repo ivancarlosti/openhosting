@@ -54,6 +54,25 @@ Rules:
 4. Every rendered pool is validated with `php-fpm -t` before the service is
    reloaded and removed again if php-fpm refuses it.
 
+## Site types and their templates
+
+| Site type | Template | Runtime |
+| --- | --- | --- |
+| PHP | `php/generic.tpl` | `fastcgi_pass 127.0.0.1:<php_fpm_port>` |
+| WordPress | `wordpress/generic.tpl` | PHP plus `wp-config.php`/readme deny rules |
+| Static | `static/generic.tpl` | `try_files $uri $uri/ =404`, no PHP |
+| Node.js / Python | `proxy/generic.tpl` | `proxy_pass http://127.0.0.1:<app_port>` |
+| Reverse proxy | `proxy/generic.tpl` | `proxy_pass <reverseProxyUrl>` |
+
+Every template serves the ACME HTTP-01 challenge from
+`/var/lib/openhosting/acme` in a `location ^~ /.well-known/acme-challenge/`
+block, so `site:ssl:install` can issue a certificate without stopping nginx.
+
+Node.js and Python sites get one systemd unit from
+`resources/systemd/app.service.tpl`: `User`/`Group` are the site user,
+`WorkingDirectory` is the document root, `ExecStart` is the validated
+`--app-command`, and `/home` stays writable for uploads and caches.
+
 ## HTTP/3 contract
 
 Every template renders HTTP/3 **on** by default:

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenHosting\Console\Command;
 
+use OpenHosting\Site\PortAllocator;
 use OpenHosting\Site\SiteFactory;
 use OpenHosting\Support\DomainValidator;
 use RuntimeException;
@@ -38,7 +39,15 @@ final class SiteUpdatePhpCommand extends AbstractSiteCommand
             $repository = $this->repository($input);
             $site = $this->site($input, $repository);
 
-            if ($site->phpFpmPort === null) {
+            if (!$site->isPhp()) {
+                throw new RuntimeException(sprintf(
+                    '%s is a %s site; "site:update:php" only changes PHP sites.',
+                    $site->domain,
+                    $site->siteType,
+                ));
+            }
+
+            if ($site->phpFpmPort === null || $site->phpVersion === null) {
                 throw new RuntimeException(sprintf(
                     'The stored row of %s has no PHP-FPM port, so its pool cannot be rewritten; '
                     . 'run "ohctl db:migrate --force" and re-add the site with "ohctl site:add:php".',
@@ -52,6 +61,21 @@ final class SiteUpdatePhpCommand extends AbstractSiteCommand
             );
             $http3Option = $input->getOption('http3');
             $http3 = is_bool($http3Option) ? $http3Option : $site->http3;
+
+            // A version switch must not reuse the port of the old pool: the old
+            // PHP-FPM master still owns it, so the new master would fail with
+            // "unable to bind listening socket ... Address already in use".
+            // Allocate a new loopback port and let the old pool be removed only
+            // after the new vhost is served.
+            $port = $site->phpFpmPort;
+
+            if ($phpVersion !== $site->phpVersion) {
+                $reserved = array_values(array_filter(
+                    $repository->usedPorts(),
+                    static fn (int $used): bool => $used !== $site->phpFpmPort,
+                ));
+                $port = (new PortAllocator())->allocate($reserved);
+            }
 
             if ($phpVersion === $site->phpVersion && $rootDirectory === $site->rootDirectory && $http3 === $site->http3) {
                 $io->note(sprintf(
@@ -71,11 +95,15 @@ final class SiteUpdatePhpCommand extends AbstractSiteCommand
                 'domain' => $site->domain,
                 'siteUser' => $site->siteUser,
                 'phpVersion' => $phpVersion,
-                'phpFpmPort' => $site->phpFpmPort,
+                'phpFpmPort' => $port,
                 'rootDirectory' => $rootDirectory,
                 'http3' => $http3,
                 'previousPhpVersion' => $site->phpVersion,
             ], $this->logger($io));
+
+            if ($status->phpVersion === null || $status->phpFpmPort === null) {
+                throw new RuntimeException('The provisioner did not report a PHP pool for this update.');
+            }
 
             $repository->save(
                 $status->domain,
@@ -83,7 +111,7 @@ final class SiteUpdatePhpCommand extends AbstractSiteCommand
                 $status->phpVersion,
                 $status->phpFpmPort,
                 $rootDirectory,
-                $http3,
+                $status->http3,
             );
 
             $repository->recordEvent(
@@ -95,11 +123,11 @@ final class SiteUpdatePhpCommand extends AbstractSiteCommand
                     'php_version' => $status->phpVersion,
                     'previous_php_version' => $site->phpVersion,
                     'root_directory' => $rootDirectory,
-                    'http3' => $http3,
+                    'http3' => $status->http3,
                 ],
             );
 
-            $io->table(['Setting', 'Value'], $this->row($repository->find($status->domain) ?? $site));
+            $io->table(['Setting', 'Value'], $this->rows($repository->find($status->domain) ?? $site));
 
             if (!$status->loaded) {
                 $io->warning(sprintf(

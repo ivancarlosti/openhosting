@@ -33,6 +33,12 @@ server {
     ssl_certificate /etc/openhosting/ssl/sites/{{server_name}}.crt;
     ssl_certificate_key /etc/openhosting/ssl/sites/{{server_name}}.key;
 
+    location ^~ /.well-known/acme-challenge/ {
+        root {{acme_webroot}};
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
     location / {
         try_files $uri $uri/ /index.php?$query_string;
     }

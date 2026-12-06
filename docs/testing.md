@@ -16,7 +16,7 @@ Ports: MariaDB `13306`, Valkey `16379`.
 
 | Suite | Command | What it covers |
 | --- | --- | --- |
-| PHP unit | `composer test` | Domain validation, vhost rendering, site provisioning (user, pool, vhost), `.env` parsing, engine gate, migration runner, panel routing, panel site management, authentication, sessions |
+| PHP unit | `composer test` | Domain validation, vhost rendering (PHP/static/proxy/WordPress), site provisioning for all six types, PHP version switches and rollback, database credential encryption, cron parsing/rendering, `.env` parsing, engine gate, migration runner, panel routing, database/TLS/cron panel actions, authentication, sessions |
 | Static analysis | `composer analyse` | PHPStan level 8 on `src/` |
 | Code style | `composer cs` | PHP-CS-Fixer, PSR-12 plus strict types |
 | Installer | `docker run --rm -v "$PWD:/mnt" -w /mnt bats/bats:latest tests/installer` | Installer library functions, HTTP/3 detection, vhost invariants |
@@ -33,7 +33,7 @@ method, a URI and a `$_POST`-shaped array, and returns a `PanelResponse`.
 | Test | Covers |
 | --- | --- |
 | `FrontControllerTest` | `/` redirects to `/setup` (no account) or `/login`; the sign-in form renders with a CSRF token; a correct password stores the session and `303`s to `/`; a wrong one answers `401` with the generic message; a missing token answers `400`; five failures answer `429`; `/setup` creates the first admin, rejects weak or mismatched passwords (`422`) and `404`s afterwards; `/logout` needs the token and destroys the session; `/health` is public JSON; unknown paths `404`; `DELETE /` and `GET /logout` answer `405` + `Allow`; a `null` `AuthService` (database down) answers `503` while `/health` stays `200` |
-| `SiteControllerTest` | `/sites` list (ordering, empty state), the type chooser, the PHP create form (suggested password, PHP versions), `201` create with the password rendered once, the exact `ohctl` argv and the password on stdin, `--no-http3`, validation failures (`422`) for domain, site user, password, SSH key and duplicate domain, CSRF `400`, CLI failure `502`, timeout `124` and "sudo refused" messages, detail page, `404` for unknown or impossible domains, update + `303` flash, an unchanged update running nothing, suspend/resume, delete with and without `--delete-site-user`, the shared-account guard, and `GET` rejected (`405`) on every action route |
+| `SiteControllerTest` | `/sites` list (ordering, empty state), the six-type chooser, the PHP and static create forms, `201` create with the password rendered once, the exact `ohctl` argv and the password on stdin, `--no-http3`, validation failures (`422`), CSRF `400`, CLI failure `502`, timeout `124` and "sudo refused" messages, detail page, `404`, update + `303` flash, suspend/resume, database create/delete, certificate request and cron add/delete argv, delete with and without `--delete-site-user`, the shared-account guard, and `GET` rejected (`405`) on every action route |
 | `AuthServiceTest` | failure counter, `401`-equivalent result, five failures → 15-minute lock, correct password refused while locked, recovery after the lock, an expired lock starting a fresh window, unknown/disabled accounts, legacy bcrypt hash rehashed on sign-in, first-admin creation |
 | `SessionTest` | 2-hour idle and 12-hour absolute timeouts, the 30-minute id rotation, id regeneration at sign-in, flash messages, `expiresAt()` |
 | `SessionStoreTest` (SQLite) | insert then update without a duplicate key, `user_id`/`ip`/`user_agent` binding, `validateId`, `updateTimestamp`, garbage collection |
@@ -176,6 +176,14 @@ end to end against a recording
   text that merely looks like one
 - ports skip both `sites.php_fpm_port` values and `ss -ltn` listeners, survive an
   unavailable `ss`, and fail with a clear message when the range is exhausted
+
+`SiteProvisionerTypesTest` covers static and Node.js provisioning: no PHP pool
+for static, ACLs for the nginx worker, a rendered systemd unit and the proxy
+vhost, plus the proxy URL/application command validators.
+`CredentialCipherTest` proves database passwords round-trip, use a fresh nonce
+and reject tampering or a changed `APP_KEY`. `CronExpressionTest` and
+`CronManagerTest` cover the five-field matcher, cron file rendering as the site
+user and rejection of unknown sites/invalid commands.
 
 `TemplateTest` covers the shared `{{placeholder}}` engine: booleans render as
 `true`/`false`, a missing variable names the template, and a value that smuggles

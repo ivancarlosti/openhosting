@@ -207,6 +207,39 @@ final class SiteProvisionerTest extends TestCase
         self::assertStringContainsString('Rolled the PHP-FPM pool and the vhost back.', implode("\n", $messages));
     }
 
+    public function testAFailedPhpVersionChangeKeepsTheOldPoolAndRemovesTheNewOne(): void
+    {
+        $this->phpFpmStub('8.5');
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+
+        $oldPool = $this->root . '/php/8.6/fpm/pool.d/example.com.conf';
+        $newPool = $this->root . '/php/8.5/fpm/pool.d/example.com.conf';
+        $oldContents = (string) file_get_contents($oldPool);
+
+        $this->nginxAcceptsTheConfiguration = false;
+
+        try {
+            $this->provisioner->change([
+                'domain' => 'example.com',
+                'siteUser' => 'example-com',
+                'phpVersion' => '8.5',
+                'phpFpmPort' => 9102,
+                'rootDirectory' => 'public',
+                'http3' => true,
+                'previousPhpVersion' => '8.6',
+            ], static function (string $message): void {
+            });
+
+            self::fail('A rejected version change must fail.');
+        } catch (RuntimeException) {
+            // Expected: nginx rejects the new vhost.
+        }
+
+        self::assertSame($oldContents, (string) file_get_contents($oldPool));
+        self::assertFileDoesNotExist($newPool);
+    }
+
     public function testSuspendsAndResumesASiteThroughItsEnabledLink(): void
     {
         $this->provisioner->apply($this->site(), static function (string $message): void {
