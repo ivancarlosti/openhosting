@@ -13,12 +13,21 @@ jobs:
     name: Build release artefacts
     runs-on: ubuntu-24.04
     steps:
-      # The repository is SHA-256, and GitHub cannot resolve a fetch by commit
-      # SHA, so the shallow default fails with "couldn't find remote ref";
-      # fetching every branch lets checkout resolve the branch ref instead.
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      # The repository uses the SHA-256 object format and the runner's git is
+      # SHA-1 only, so actions/checkout cannot clone it at all ("mismatched
+      # algorithms: client sha1; server sha256"). Download the archive over
+      # HTTPS instead of changing it back, which GitHub does not allow.
+      - name: Download the source tree
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY}"
+          ref="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
+            repo="$(jq -r .pull_request.head.repo.full_name "${GITHUB_EVENT_PATH}")"
+            ref="$(jq -r .pull_request.head.sha "${GITHUB_EVENT_PATH}")"
+          fi
+          curl -fsSL "https://codeload.github.com/${repo}/tar.gz/${ref}" |
+            tar -xz --strip-components=1
 
       - name: Build source archive
         run: |

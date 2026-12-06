@@ -209,14 +209,16 @@ docker run --rm nginx:mainline nginx -V 2>&1 | grep http_v3
 JavaScript (CodeQL has no PHP support). `dependabot.yml` keeps Composer,
 GitHub Actions and the Docker base image current.
 
-Every checkout passes `fetch-depth: 0` on purpose: the repository is a SHA-256
-object-format one, and GitHub cannot serve a fetch by commit SHA there, so the
-default shallow checkout of a push run dies with
-`fatal: couldn't find remote ref <sha>` before any job starts. Fetching every
-branch lets `actions/checkout` resolve `refs/remotes/origin/<branch>` instead.
-A pull-request run is still checked out by SHA (`refs/pull/<n>/merge`), so it
-fails the same way; validate a branch with `gh workflow run` on a temporary
-workflow, or locally with `composer check`, until the repository is migrated.
+Every job downloads the source archive with `curl` + `tar` instead of running
+`actions/checkout`. This repository uses the SHA-256 object format, the git on
+GitHub-hosted runners is built for SHA-1 only, and cloning therefore dies with
+`fatal: mismatched algorithms: client sha1; server sha256` before the first step
+(`fetch-depth: 0` only changes the error to `couldn't find remote ref <sha>`).
+GitHub does not convert a repository back to SHA-1, so the archive from
+`codeload.github.com` — which needs no git client — is the way in. The cost is a
+checkout without `.git`: nothing under `src/`, `bin/` or `tests/` shells out to
+git, so the suite is unaffected, but a step that needs history or `git describe`
+would have to add it back.
 
 ## Panel smoke test without a VM
 
