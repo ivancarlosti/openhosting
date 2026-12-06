@@ -205,9 +205,9 @@ docker run --rm nginx:mainline nginx -V 2>&1 | grep http_v3
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs shellcheck, actionlint, bats and
-`composer check`. `codeql.yml` analyses the workflows and any shipped
-JavaScript (CodeQL has no PHP support). `dependabot.yml` keeps Composer,
-GitHub Actions and the Docker base image current.
+`composer check`. `codeql.yml` analyses the Actions workflows only: CodeQL has
+no PHP support and the repository ships no JavaScript. `dependabot.yml` keeps
+Composer, GitHub Actions and the Docker base image current.
 
 Every job downloads the source archive with `curl` + `tar` instead of running
 `actions/checkout`. This repository uses the SHA-256 object format, the git on

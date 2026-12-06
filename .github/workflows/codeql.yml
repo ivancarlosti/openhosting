@@ -19,9 +19,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # CodeQL does not support PHP; the Actions workflows and any shipped
-        # JavaScript assets are the analysable surface of this repository.
-        language: [actions, javascript-typescript]
+        # CodeQL has no PHP support and the repository ships no JavaScript, so
+        # the Actions workflows are the only analysable surface today. Add
+        # javascript-typescript here once the panel ships any .js/.ts asset —
+        # CodeQL fails the run outright when a language has no source.
+        language: [actions]
     steps:
       # The repository uses the SHA-256 object format and the runner's git is
       # SHA-1 only, so actions/checkout cannot clone it at all ("mismatched
