@@ -198,7 +198,7 @@ info()  { progress_clear; printf '%s[info]%s  %s\n' "$c_blue"   "$c_reset" "$*" 
 ok()    { progress_clear; printf '%s[ ok ]%s  %s\n' "$c_green"  "$c_reset" "$*" >&2; log "OK    $*"; progress_draw; }
 warn()  { progress_clear; printf '%s[warn]%s  %s\n' "$c_yellow" "$c_reset" "$*" >&2; log "WARN  $*"; progress_draw; }
 error() { progress_clear; printf '%s[fail]%s  %s\n' "$c_red"    "$c_reset" "$*" >&2; log "ERROR $*"; progress_draw; }
-die()   { error "$*"; exit 1; }
+die()   { error "$*"; progress_abort; exit 1; }
 
 step() {
   progress_advance "$*"
@@ -2099,6 +2099,9 @@ main() {
 }
 
 if [[ "${OPENHOSTING_LIB_ONLY:-0}" != "1" ]]; then
+  # Safety net: whatever ends the script, the pinned bar line must not eat the
+  # shell prompt. progress_abort is a no-op once progress_finish froze the bar.
+  trap 'progress_abort' EXIT
   trap 'trap_handler' ERR
   main "$@"
 fi

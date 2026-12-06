@@ -1017,5 +1017,9 @@ teardown() {
   grep -q 'progress_finish' <<<"$main_body"
   trap_body="$(declare -f trap_handler)"
   grep -q 'progress_abort' <<<"$trap_body"
+  # die() and the EXIT trap both abort, so a failure never leaves the bar
+  # swallowing the shell prompt.
+  grep -q 'progress_abort' <<<"$(declare -f die)"
+  grep -q "trap 'progress_abort' EXIT" "${BATS_TEST_DIRNAME}/../../install.sh"
 }
 
