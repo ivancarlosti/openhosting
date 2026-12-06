@@ -35,12 +35,18 @@ The installer is idempotent: every stage writes a marker into
 | `--verbose` | Log each executed command |
 | `--no-swap` | Do not create `/swapfile` |
 | `--panel-port=PORT` | Panel HTTPS port (default 8443) |
+| `--panel-db=sqlite\|mariadb` | Panel metadata store. `sqlite` is the default (CloudPanel-style); site databases stay on MariaDB either way |
 | `--nginx=auto\|distro\|nginx.org` | Which nginx build to use. `auto` detects `--with-http_v3_module` |
 | `--valkey=auto\|distro\|source` | Install Valkey from the distribution or build it from source |
 
 `DB_ENGINE` must match `^MARIADB_12\.` — `MYSQL_*`, `MARIADB_10.*` and
 `MARIADB_11.*` terminate the installer with an explicit message. There is no
 fallback engine.
+
+`PANEL_DB_ENGINE` controls only the panel's own metadata. `sqlite` (the default
+for new installations) writes `/opt/openhosting/shared/panel.sqlite` and needs
+`php8.5-sqlite3`; the installer adds it. `mariadb` keeps the historical panel
+database in MariaDB. Hosted site databases are always MariaDB.
 
 ## What the installer does
 
@@ -49,8 +55,8 @@ fallback engine.
 2. Repositories: Sury PHP (`php8.2` … `php8.6`), MariaDB 12.3, and nginx.org
    mainline when the distribution nginx lacks HTTP/3.
 3. Packages: base tooling, MariaDB 12.3, Valkey, nginx, PHP 8.2–8.6 (CLI, FPM,
-   common extensions), Node.js via nvm, Python 3, rclone, UFW, fail2ban with
-   `python3-systemd` (journald backend), chrony.
+   common extensions including `sqlite3`), Node.js via nvm, Python 3, rclone,
+   UFW, fail2ban with `python3-systemd` (journald backend), chrony.
 4. Panel user `openhosting`, release directory `/opt/openhosting`, secrets in
    `/etc/openhosting/secrets` (0600), self-signed certificate in
    `/etc/openhosting/ssl`.

@@ -44,7 +44,7 @@ final class DbCheckCommand extends Command
         }
 
         try {
-            $pdo = Connection::fromEnv($env);
+            $pdo = Connection::panel($env);
             $version = Connection::serverDescription($pdo);
         } catch (Throwable $exception) {
             $io->error(sprintf(
@@ -57,11 +57,12 @@ final class DbCheckCommand extends Command
         }
 
         $missing = [];
+        $sqlite = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME) === 'sqlite';
 
         foreach (self::REQUIRED_TABLES as $table) {
-            $statement = $pdo->prepare(
-                'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = :table',
-            );
+            $statement = $pdo->prepare($sqlite
+                ? "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = :table"
+                : 'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = :table');
             $statement->execute(['table' => $table]);
 
             if ((int) $statement->fetchColumn() === 0) {
@@ -69,10 +70,15 @@ final class DbCheckCommand extends Command
             }
         }
 
+        $engine = strtolower($env->get('PANEL_DB_ENGINE', Connection::PANEL_ENGINE_MARIADB) ?? Connection::PANEL_ENGINE_MARIADB);
+
         $io->table(['Setting', 'Value'], [
             ['Server', $version],
-            ['Database', $env->get('DB_DATABASE', '(unset)') ?? '(unset)'],
-            ['Host', $env->get('DB_HOST', '127.0.0.1') ?? '127.0.0.1'],
+            ['Panel engine', $engine],
+            ['Database', $engine === Connection::PANEL_ENGINE_SQLITE
+                ? ($env->get('PANEL_DB_PATH', '(unset)') ?? '(unset)')
+                : ($env->get('DB_DATABASE', '(unset)') ?? '(unset)')],
+            ['Host', $engine === Connection::PANEL_ENGINE_SQLITE ? 'local file' : ($env->get('DB_HOST', '127.0.0.1') ?? '127.0.0.1')],
             ['Schema', $missing === [] ? 'up to date' : 'missing: ' . implode(', ', $missing)],
         ]);
 

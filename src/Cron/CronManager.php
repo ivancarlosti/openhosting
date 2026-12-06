@@ -31,7 +31,7 @@ final class CronManager
     public static function open(?string $envFile = null): ?self
     {
         try {
-            return new self(Connection::fromEnv(Env::locate($envFile)));
+            return new self(Connection::panel(Env::locate($envFile)));
         } catch (Throwable) {
             return null;
         }

@@ -9,7 +9,9 @@ use DateTimeZone;
 use InvalidArgumentException;
 use OpenHosting\Auth\AuthService;
 use OpenHosting\Auth\PasswordHasher;
+use OpenHosting\Auth\Totp;
 use OpenHosting\Auth\User;
+use OpenHosting\Database\CredentialCipher;
 use OpenHosting\Tests\Support\InMemoryUserStore;
 use PHPUnit\Framework\TestCase;
 
@@ -206,12 +208,70 @@ final class AuthServiceTest extends TestCase
         self::assertNull($this->auth()->user(999));
     }
 
+    public function testPasswordSuccessWithTotpEnabledAsksForTheSecondFactor(): void
+    {
+        $user = $this->user();
+        $secret = Totp::generateSecret();
+        $auth = $this->authWithCipher();
+
+        self::assertTrue($auth->enableTotp($user->id, $secret, Totp::code($secret, $this->now->getTimestamp())));
+        $result = $auth->attempt('admin', self::PASSWORD);
+
+        self::assertTrue($result->isTotpRequired());
+        self::assertFalse($result->isSuccess());
+        self::assertNull($this->users->findById($user->id)?->lastLoginAt);
+    }
+
+    public function testTotpVerificationCompletesTheSignInAndWrongCodesCount(): void
+    {
+        $user = $this->user();
+        $secret = Totp::generateSecret();
+        $auth = $this->authWithCipher();
+        $auth->enableTotp($user->id, $secret, Totp::code($secret, $this->now->getTimestamp()));
+
+        $result = $auth->verifyTotp($this->users->findById($user->id) ?? $user, '000000');
+
+        self::assertFalse($result->isSuccess());
+        self::assertSame(1, $this->users->findById($user->id)?->failedLoginAttempts);
+
+        $good = $auth->verifyTotp($this->users->findById($user->id) ?? $user, Totp::code($secret, $this->now->getTimestamp()));
+
+        self::assertTrue($good->isSuccess());
+        self::assertSame(0, $this->users->findById($user->id)?->failedLoginAttempts);
+        self::assertSame($this->now->getTimestamp(), $this->users->findById($user->id)?->lastLoginAt?->getTimestamp());
+    }
+
+    public function testTotpSecretIsEncryptedAndDisableRequiresThePassword(): void
+    {
+        $user = $this->user();
+        $secret = Totp::generateSecret();
+        $auth = $this->authWithCipher();
+        $auth->enableTotp($user->id, $secret, Totp::code($secret, $this->now->getTimestamp()));
+
+        $stored = $this->users->findById($user->id)?->totpSecret ?? '';
+        self::assertStringStartsWith('v1:', $stored);
+        self::assertStringNotContainsString($secret, $stored);
+        self::assertFalse($auth->disableTotp($user->id, 'wrong'));
+        self::assertTrue($auth->disableTotp($user->id, self::PASSWORD));
+        self::assertFalse($this->users->findById($user->id)?->totpEnabled);
+    }
+
     private function auth(): AuthService
     {
         return new AuthService(
             $this->users,
             new PasswordHasher(),
             fn (): DateTimeImmutable => $this->now,
+        );
+    }
+
+    private function authWithCipher(): AuthService
+    {
+        return new AuthService(
+            $this->users,
+            new PasswordHasher(),
+            fn (): DateTimeImmutable => $this->now,
+            new CredentialCipher(str_repeat('k', 32)),
         );
     }
 

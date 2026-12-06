@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OpenHosting\Database;
 
 use InvalidArgumentException;
+use OpenHosting\Site\LinuxUser;
 use OpenHosting\Support\DomainValidator;
 use OpenHosting\Support\Env;
 use OpenHosting\System\CommandRunner;
@@ -40,6 +41,7 @@ final class DatabaseManager
         private readonly string $rootHost = 'localhost',
         private readonly int $rootPort = 3306,
         private readonly string $dumpBinary = '/usr/bin/mariadb-dump',
+        private readonly LinuxUser $users = new LinuxUser(),
     ) {
     }
 
@@ -52,7 +54,7 @@ final class DatabaseManager
         try {
             $env = Env::locate($envFile);
 
-            return new self(Connection::fromEnv($env), CredentialCipher::fromEnv($env));
+            return new self(Connection::panel($env), CredentialCipher::fromEnv($env));
         } catch (Throwable) {
             return null;
         }
@@ -175,8 +177,10 @@ final class DatabaseManager
             ));
         }
 
+        $siteUser = $this->siteUser($siteId);
+
         $this->createSchema($name);
-        $this->createUser($username, $password);
+        $this->createUser($username, $password, $name);
 
         try {
             $this->pdo->beginTransaction();
@@ -194,10 +198,22 @@ final class DatabaseManager
                 'password' => $this->cipher->encrypt($password),
                 'host' => self::HOSTS[0],
             ]);
+
+            // `ohsite db:export/import` runs as the site user, so the plaintext
+            // credentials live in a 0600 file under the site home, never in a
+            // world-readable location.
+            if ($siteUser !== null) {
+                $this->users->writeDatabaseCredentials($siteUser, $name, $username, $password);
+            }
+
             $this->pdo->commit();
         } catch (Throwable $exception) {
             if ($this->pdo->inTransaction()) {
                 $this->pdo->rollBack();
+            }
+
+            if ($siteUser !== null) {
+                $this->users->removeDatabaseCredentials($siteUser, $name);
             }
 
             $this->dropUser($username);
@@ -245,6 +261,7 @@ final class DatabaseManager
         }
 
         $users = $this->users($name);
+        $siteUser = $this->databaseSiteUser($name);
 
         if ($drop) {
             $this->dropSchema($name);
@@ -256,6 +273,10 @@ final class DatabaseManager
 
         $statement = $this->pdo->prepare('DELETE FROM site_databases WHERE name = :name');
         $statement->execute(['name' => $name]);
+
+        if ($siteUser !== null) {
+            $this->users->removeDatabaseCredentials($siteUser, $name);
+        }
     }
 
     /**
@@ -334,7 +355,7 @@ final class DatabaseManager
         $this->rootPdo()->exec(sprintf('DROP DATABASE IF EXISTS `%s`', $name));
     }
 
-    private function createUser(string $username, string $password): void
+    private function createUser(string $username, string $password, string $database): void
     {
         foreach (self::HOSTS as $host) {
             try {
@@ -349,6 +370,12 @@ final class DatabaseManager
                     $username,
                     $host,
                     $password,
+                ));
+                $this->rootPdo()->exec(sprintf(
+                    "GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s'",
+                    $database,
+                    $username,
+                    $host,
                 ));
             } catch (PDOException $exception) {
                 throw new RuntimeException(sprintf('Unable to create the database user "%s": %s', $username, $exception->getMessage()), 0, $exception);
@@ -411,6 +438,26 @@ final class DatabaseManager
         $id = $statement->fetchColumn();
 
         return is_numeric($id) ? (int) $id : null;
+    }
+
+    private function siteUser(int $siteId): ?string
+    {
+        $statement = $this->pdo->prepare('SELECT site_user FROM sites WHERE id = :id');
+        $statement->execute(['id' => $siteId]);
+        $user = $statement->fetchColumn();
+
+        return is_string($user) && $user !== '' ? $user : null;
+    }
+
+    private function databaseSiteUser(string $database): ?string
+    {
+        $statement = $this->pdo->prepare(
+            'SELECT s.site_user FROM site_databases sd JOIN sites s ON s.id = sd.site_id WHERE sd.name = :name',
+        );
+        $statement->execute(['name' => $database]);
+        $user = $statement->fetchColumn();
+
+        return is_string($user) && $user !== '' ? $user : null;
     }
 
     private function databaseRow(string $column, string $value): ?int

@@ -104,17 +104,45 @@
 
                     <button type="submit">Save changes</button>
                 </form>
-                <p class="hint">A change rewrites the pool and the vhost, reloads PHP-FPM and nginx, and rolls back on failure.</p>
+                <p class="hint">
+                    A change rewrites the pool and the vhost, reloads PHP-FPM and nginx, and rolls back on failure.
+                    {% if user.role == 'admin' %}
+                        <a href="/sites/{{ site.domain }}/vhost">Edit the raw vhost</a>.
+                    {% endif %}
+                </p>
             </article>
         {% else %}
             <article class="card">
                 <h2>Settings</h2>
-                <p class="lede">
-                    This site type is managed by its CLI settings:
-                    <code>ohctl site:delete --domain={{ site.domain }}</code> removes it.
-                    Change a Node.js/Python command in the systemd unit under
-                    <code>/etc/systemd/system</code>, then run <code>systemctl daemon-reload</code> and
-                    <code>systemctl restart openhosting-{{ site.domain }}.service</code>.
+                <form method="post" action="/sites/{{ site.domain }}/update-app">
+                    <input type="hidden" name="_token" value="{{ csrf }}">
+
+                    <label for="root_directory">Document root</label>
+                    <input id="root_directory" name="root_directory" type="text" value="{{ site.root_directory }}">
+
+                    {% if site.site_type == 'nodejs' or site.site_type == 'python' %}
+                        <label for="app_port">Application port</label>
+                        <input id="app_port" name="app_port" type="text" inputmode="numeric" value="{{ site.app_port }}">
+                        <label for="app_command">Application command</label>
+                        <input id="app_command" name="app_command" type="text" spellcheck="false" value="{{ site.app_command }}">
+                    {% elseif site.site_type == 'reverse-proxy' %}
+                        <label for="proxy_url">Upstream URL</label>
+                        <input id="proxy_url" name="proxy_url" type="url" value="{{ site.reverse_proxy_url }}">
+                    {% endif %}
+
+                    <label class="check" for="http3">
+                        <input id="http3" name="http3" type="checkbox" value="1"{% if site.http3 %} checked{% endif %}>
+                        Serve HTTP/3
+                    </label>
+
+                    <button type="submit">Save changes</button>
+                </form>
+                <p class="hint">
+                    A change rewrites the vhost (and the systemd unit for Node.js/Python),
+                    reloads nginx and rolls back on failure.
+                    {% if user.role == 'admin' %}
+                        <a href="/sites/{{ site.domain }}/vhost">Edit the raw vhost</a>.
+                    {% endif %}
                 </p>
             </article>
         {% endif %}

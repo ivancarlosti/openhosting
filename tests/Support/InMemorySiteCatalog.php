@@ -23,6 +23,11 @@ final class InMemorySiteCatalog implements SiteCatalog
      */
     private array $sites = [];
 
+    /**
+     * @var array<int, array<string, true>>
+     */
+    private array $assignments = [];
+
     public function put(SiteSummary $site): void
     {
         $this->sites[$site->domain] = $site;
@@ -75,6 +80,34 @@ final class InMemorySiteCatalog implements SiteCatalog
     public function find(string $domain): ?SiteSummary
     {
         return $this->sites[$domain] ?? null;
+    }
+
+    /**
+     * @return list<SiteSummary>
+     */
+    public function allForUser(int $userId): array
+    {
+        return array_values(array_filter(
+            $this->all(),
+            fn (SiteSummary $site): bool => isset($this->assignments[$userId][$site->domain]),
+        ));
+    }
+
+    public function canManage(int $userId, string $domain): bool
+    {
+        return isset($this->assignments[$userId][$domain]);
+    }
+
+    public function assignUser(int $userId, string $domain): void
+    {
+        if (isset($this->sites[$domain])) {
+            $this->assignments[$userId][$domain] = true;
+        }
+    }
+
+    public function unassignUser(int $userId, string $domain): void
+    {
+        unset($this->assignments[$userId][$domain]);
     }
 
     public function countForSiteUser(string $siteUser): int

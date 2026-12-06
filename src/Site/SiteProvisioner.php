@@ -222,7 +222,7 @@ final class SiteProvisioner
             throw $exception;
         }
 
-        return new SiteStatus(
+        $status = new SiteStatus(
             domain: $domain,
             siteUser: $siteUser,
             userCreated: $userCreated,
@@ -241,6 +241,9 @@ final class SiteProvisioner
             reverseProxyUrl: $reverseProxyUrl,
             systemdUnit: $systemdUnit,
         );
+        $this->persistMetadata($status, $log);
+
+        return $status;
     }
 
     /**
@@ -301,6 +304,242 @@ final class SiteProvisioner
         };
 
         return $this->publishRendered($domain, $vhostPath, $enabledPath, $render, $http3, $log);
+    }
+
+    /**
+     * Change the settings of a non-PHP site: document root and HTTP/3 for every
+     * type, the application port/command for Node.js/Python, the upstream URL
+     * for a reverse proxy.
+     *
+     * The unit is rewritten and restarted before the vhost is pointed at the new
+     * port. On any failure the previous unit and vhost are restored, so a
+     * rejected change never leaves the site with half of the new settings.
+     *
+     * @param array{
+     *     rootDirectory?: string,
+     *     http3?: bool,
+     *     appPort?: int,
+     *     appCommand?: string,
+     *     reverseProxyUrl?: string
+     * } $changes
+     * @param callable(string): void $log
+     */
+    public function update(SiteSummary $site, array $changes, callable $log): SiteStatus
+    {
+        if ($site->isPhp()) {
+            throw new RuntimeException(sprintf('%s is a PHP site; use "site:update:php" instead.', $site->domain));
+        }
+
+        $domain = DomainValidator::assertDomain($site->domain);
+        $rootDirectory = DomainValidator::assertRootDirectory($changes['rootDirectory'] ?? $site->rootDirectory);
+        $http3 = $changes['http3'] ?? $site->http3;
+        $appPort = $changes['appPort'] ?? $site->appPort;
+        $appCommand = $changes['appCommand'] ?? $site->appCommand;
+        $reverseProxyUrl = $changes['reverseProxyUrl'] ?? $site->reverseProxyUrl;
+
+        if ($site->isApplication()) {
+            if ($appPort === null) {
+                throw new RuntimeException('A Node.js/Python site needs an application port.');
+            }
+
+            $appCommand = self::assertAppCommand($appCommand ?? '');
+        }
+
+        if ($site->siteType === SiteType::REVERSE_PROXY) {
+            $reverseProxyUrl = self::assertProxyUrl($reverseProxyUrl ?? '');
+        }
+
+        $this->users->assertUsable($site->siteUser);
+        $documentRoot = $this->users->ensureDocumentRoot($site->siteUser, $domain, $rootDirectory);
+        $vhostPath = $this->vhostPath($domain);
+        $enabledPath = $this->enabledPath($domain);
+        $previousVhost = is_file($vhostPath) ? (string) file_get_contents($vhostPath) : null;
+        $previousLink = is_link($enabledPath) ? (string) readlink($enabledPath) : null;
+        $unitName = $site->isApplication() ? SystemdUnit::nameForDomain($domain) : null;
+        $previousUnit = $unitName === null ? null : $this->systemd->contents($unitName);
+
+        try {
+            if ($site->isApplication() && $unitName !== null && $appPort !== null) {
+                $this->writeApplicationUnit(
+                    $site->siteType,
+                    $domain,
+                    $site->siteUser,
+                    $this->users->homeDirectory($site->siteUser),
+                    $documentRoot,
+                    $appCommand ?? '',
+                );
+                $http3 = $this->publishRendered(
+                    $domain,
+                    $vhostPath,
+                    $enabledPath,
+                    fn (bool $mode): string => $this->renderer->renderProxySite([
+                        'domain' => $domain,
+                        'siteUser' => $site->siteUser,
+                        'root' => $documentRoot,
+                        'rootDirectory' => $rootDirectory,
+                        'appPort' => $appPort,
+                        'siteType' => $site->siteType,
+                        'http3' => $mode,
+                        'altSvc' => $mode && $this->certificates->isTrusted($domain),
+                    ]),
+                    $http3,
+                    $log,
+                );
+            } elseif ($site->siteType === SiteType::REVERSE_PROXY) {
+                $http3 = $this->publishRendered(
+                    $domain,
+                    $vhostPath,
+                    $enabledPath,
+                    fn (bool $mode): string => $this->renderer->renderProxySite([
+                        'domain' => $domain,
+                        'siteUser' => $site->siteUser,
+                        'root' => $documentRoot,
+                        'rootDirectory' => $rootDirectory,
+                        'proxyTarget' => (string) $reverseProxyUrl,
+                        'siteType' => SiteType::REVERSE_PROXY,
+                        'http3' => $mode,
+                        'altSvc' => $mode && $this->certificates->isTrusted($domain),
+                    ]),
+                    $http3,
+                    $log,
+                );
+            } else {
+                $worker = $this->nginx->workerAccount();
+
+                if ($worker !== null) {
+                    $this->users->grantWebServerRead($site->siteUser, $documentRoot, $worker, $log);
+                }
+
+                $http3 = $this->publishRendered(
+                    $domain,
+                    $vhostPath,
+                    $enabledPath,
+                    fn (bool $mode): string => $this->renderer->renderStaticSite([
+                        'domain' => $domain,
+                        'siteUser' => $site->siteUser,
+                        'root' => $documentRoot,
+                        'rootDirectory' => $rootDirectory,
+                        'http3' => $mode,
+                        'altSvc' => $mode && $this->certificates->isTrusted($domain),
+                    ]),
+                    $http3,
+                    $log,
+                );
+            }
+        } catch (Throwable $exception) {
+            if ($unitName !== null) {
+                if ($previousUnit === null) {
+                    $this->systemd->remove($unitName);
+                } else {
+                    $this->systemd->apply($unitName, $previousUnit);
+                }
+            }
+
+            $this->restore($vhostPath, $enabledPath, $previousVhost, $previousLink);
+            $log('Rolled the application unit and the vhost back.');
+
+            throw $exception;
+        }
+
+        $status = new SiteStatus(
+            domain: $domain,
+            siteUser: $site->siteUser,
+            userCreated: false,
+            documentRoot: $documentRoot,
+            vhostPath: $vhostPath,
+            vhostEnabled: is_link($enabledPath) && readlink($enabledPath) === $vhostPath,
+            loaded: $this->nginx->isServerNameLoaded($domain),
+            enabledDirectory: $this->enabledDirectory,
+            http3: $http3,
+            siteType: $site->siteType,
+            appPort: $appPort,
+            appCommand: $appCommand,
+            reverseProxyUrl: $reverseProxyUrl,
+            systemdUnit: $unitName,
+        );
+        $this->persistMetadata($status, $log);
+
+        return $status;
+    }
+
+    public function vhostContents(string $domain): string
+    {
+        $path = $this->vhostPath($domain);
+
+        if (!is_file($path)) {
+            throw new RuntimeException(sprintf('There is no vhost for "%s" in %s.', $domain, $this->vhostDirectory));
+        }
+
+        $contents = file_get_contents($path);
+
+        if ($contents === false) {
+            throw new RuntimeException(sprintf('Unable to read "%s".', $path));
+        }
+
+        return $contents;
+    }
+
+    /**
+     * Replace a vhost by hand, with the same syntax guard and rollback as any
+     * generated change. This is the raw editor; `site:update:app` is the safe
+     * path for ordinary settings.
+     *
+     * @param callable(string): void $log
+     */
+    public function replaceVhost(string $domain, string $contents, callable $log): void
+    {
+        $domain = DomainValidator::assertDomain($domain);
+
+        if (trim($contents) === '') {
+            throw new RuntimeException('Refusing to write an empty vhost.');
+        }
+
+        $path = $this->vhostPath($domain);
+        $previous = is_file($path) ? (string) file_get_contents($path) : null;
+
+        $this->writeContents($path, $contents);
+        $test = $this->nginx->test();
+
+        if (!$test->successful()) {
+            if ($previous === null) {
+                @unlink($path);
+            } else {
+                @file_put_contents($path, $previous);
+                @chmod($path, 0644);
+            }
+
+            throw new RuntimeException(sprintf(
+                'nginx rejected the edited vhost for %s (%s); the previous file was restored.',
+                $domain,
+                $test->describe(),
+            ));
+        }
+
+        $reload = $this->nginx->reload();
+
+        if (!$reload->successful()) {
+            if ($previous === null) {
+                @unlink($path);
+            } else {
+                @file_put_contents($path, $previous);
+                @chmod($path, 0644);
+            }
+
+            if ($this->nginx->test()->successful()) {
+                $this->nginx->reload();
+            }
+
+            throw new RuntimeException(sprintf(
+                'Unable to reload nginx (%s); the previous vhost was restored.',
+                $reload->describe(),
+            ));
+        }
+
+        if (!$this->nginx->isServerNameLoaded($domain)) {
+            $log(sprintf('Warning: "nginx -T" does not list %s after the edit.', $domain));
+        }
+
+        $log(sprintf('Vhost %s replaced and nginx reloaded.', $path));
     }
 
     /**
@@ -382,7 +621,7 @@ final class SiteProvisioner
             throw $exception;
         }
 
-        return new SiteStatus(
+        $status = new SiteStatus(
             domain: $domain,
             siteUser: $siteUser,
             userCreated: false,
@@ -396,6 +635,32 @@ final class SiteProvisioner
             enabledDirectory: $this->enabledDirectory,
             http3: $http3,
         );
+        $this->persistMetadata($status, $log);
+
+        return $status;
+    }
+
+    private function persistMetadata(SiteStatus $status, callable $log): void
+    {
+        try {
+            $this->users->writeSiteMetadata($status->siteUser, $status->domain, [
+                'domain' => $status->domain,
+                'site_user' => $status->siteUser,
+                'site_type' => $status->siteType,
+                'document_root' => $status->documentRoot,
+                'php_version' => $status->phpVersion,
+                'php_fpm_port' => $status->phpFpmPort,
+                'app_port' => $status->appPort,
+                'app_command' => $status->appCommand,
+                'reverse_proxy_url' => $status->reverseProxyUrl,
+                'http3' => $status->http3,
+                'url' => $status->url(),
+            ]);
+        } catch (Throwable $exception) {
+            // The site is already serving; a metadata file only matters to
+            // `ohsite`, so do not fail provisioning on it.
+            $log(sprintf('Warning: could not write the site metadata for ohtsite: %s', $exception->getMessage()));
+        }
     }
 
     /**
@@ -548,6 +813,8 @@ final class SiteProvisioner
                 throw new RuntimeException(sprintf('Unable to reload nginx (%s).', $reload->describe()));
             }
         }
+
+        $this->users->removeSiteMetadata($siteUser, $domain);
 
         if ($deleteSiteUser) {
             $this->users->remove($siteUser, true, $log);

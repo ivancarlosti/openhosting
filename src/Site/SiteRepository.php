@@ -41,7 +41,7 @@ final class SiteRepository implements SiteCatalog
     public static function open(?string $envFile = null): ?self
     {
         try {
-            return new self(Connection::fromEnv(Env::locate($envFile)));
+            return new self(Connection::panel(Env::locate($envFile)));
         } catch (Throwable) {
             return null;
         }
@@ -110,6 +110,83 @@ final class SiteRepository implements SiteCatalog
         $row = $statement->fetch();
 
         return is_array($row) ? self::summary($row) : null;
+    }
+
+    /**
+     * @return list<SiteSummary>
+     */
+    public function allForUser(int $userId): array
+    {
+        $statement = $this->pdo->prepare(
+            'SELECT s.' . str_replace(', ', ', s.', self::COLUMNS)
+            . ' FROM sites s JOIN user_sites us ON us.site_id = s.id'
+            . ' WHERE us.user_id = :user_id ORDER BY s.domain',
+        );
+        $statement->execute(['user_id' => $userId]);
+        $sites = [];
+
+        foreach ($statement->fetchAll() as $row) {
+            if (is_array($row)) {
+                $sites[] = self::summary($row);
+            }
+        }
+
+        return $sites;
+    }
+
+    public function canManage(int $userId, string $domain): bool
+    {
+        $statement = $this->pdo->prepare(
+            'SELECT 1 FROM sites s JOIN user_sites us ON us.site_id = s.id'
+            . ' WHERE us.user_id = :user_id AND s.domain = :domain',
+        );
+        $statement->execute([
+            'user_id' => $userId,
+            'domain' => DomainValidator::assertDomain($domain),
+        ]);
+
+        return $statement->fetchColumn() !== false;
+    }
+
+    public function assignUser(int $userId, string $domain): void
+    {
+        $domain = DomainValidator::assertDomain($domain);
+        $siteId = $this->idOf($domain);
+
+        if ($siteId === null) {
+            throw new RuntimeException(sprintf('No site "%s" exists.', $domain));
+        }
+
+        if (!$this->userExists($userId)) {
+            throw new RuntimeException(sprintf('No panel account with id %d exists.', $userId));
+        }
+
+        if ($this->canManage($userId, $domain)) {
+            return;
+        }
+
+        $statement = $this->pdo->prepare('INSERT INTO user_sites (user_id, site_id) VALUES (:user_id, :site_id)');
+        $statement->execute(['user_id' => $userId, 'site_id' => $siteId]);
+    }
+
+    public function unassignUser(int $userId, string $domain): void
+    {
+        $siteId = $this->idOf(DomainValidator::assertDomain($domain));
+
+        if ($siteId === null) {
+            return;
+        }
+
+        $statement = $this->pdo->prepare('DELETE FROM user_sites WHERE user_id = :user_id AND site_id = :site_id');
+        $statement->execute(['user_id' => $userId, 'site_id' => $siteId]);
+    }
+
+    private function userExists(int $userId): bool
+    {
+        $statement = $this->pdo->prepare('SELECT 1 FROM users WHERE id = :id');
+        $statement->execute(['id' => $userId]);
+
+        return $statement->fetchColumn() !== false;
     }
 
     public function countForSiteUser(string $siteUser): int

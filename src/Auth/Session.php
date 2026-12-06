@@ -43,6 +43,15 @@ final class Session
 
     private const KEY_FLASH = 'flash';
 
+    private const KEY_PENDING_2FA = 'pending_2fa_user';
+
+    private const KEY_PENDING_2FA_AT = 'pending_2fa_at';
+
+    private const KEY_PENDING_TOTP_SECRET = 'pending_totp_secret';
+
+    /** A first-factor success is only useful for this long. */
+    public const PENDING_2FA_TIMEOUT = 300;
+
     /**
      * @param Closure(): DateTimeImmutable|null $clock
      */
@@ -117,6 +126,59 @@ final class Session
             self::KEY_ROLE => $user->role,
             self::KEY_CSRF => bin2hex(random_bytes(32)),
         ]);
+    }
+
+    public function setPendingTwoFactor(int $userId): void
+    {
+        $data = $this->storage->read();
+        $data[self::KEY_PENDING_2FA] = $userId;
+        $data[self::KEY_PENDING_2FA_AT] = $this->timestamp();
+        $this->storage->write($data);
+    }
+
+    public function pendingTwoFactorUserId(): ?int
+    {
+        $data = $this->storage->read();
+        $userId = self::intOf($data[self::KEY_PENDING_2FA] ?? null);
+        $at = self::intOf($data[self::KEY_PENDING_2FA_AT] ?? null);
+
+        if ($userId === null || $at === null) {
+            return null;
+        }
+
+        if ($this->timestamp() - $at > self::PENDING_2FA_TIMEOUT) {
+            $this->clearPendingTwoFactor();
+
+            return null;
+        }
+
+        return $userId;
+    }
+
+    public function clearPendingTwoFactor(): void
+    {
+        $data = $this->storage->read();
+        unset($data[self::KEY_PENDING_2FA], $data[self::KEY_PENDING_2FA_AT]);
+        $this->storage->write($data);
+    }
+
+    public function setPendingTotpSecret(string $secret): void
+    {
+        $data = $this->storage->read();
+        $data[self::KEY_PENDING_TOTP_SECRET] = $secret;
+        $this->storage->write($data);
+    }
+
+    public function pendingTotpSecret(): ?string
+    {
+        return self::stringOf($this->storage->read()[self::KEY_PENDING_TOTP_SECRET] ?? null);
+    }
+
+    public function clearPendingTotpSecret(): void
+    {
+        $data = $this->storage->read();
+        unset($data[self::KEY_PENDING_TOTP_SECRET]);
+        $this->storage->write($data);
     }
 
     public function logout(): void

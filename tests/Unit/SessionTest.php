@@ -141,6 +141,23 @@ final class SessionTest extends TestCase
         );
     }
 
+    public function testPendingTwoFactorExpiresAfterFiveMinutesAndLoginClearsIt(): void
+    {
+        $session = $this->session();
+        $session->setPendingTwoFactor(7);
+
+        self::assertSame(7, $session->pendingTwoFactorUserId());
+
+        $this->advance(Session::PENDING_2FA_TIMEOUT + 1);
+
+        self::assertNull($session->pendingTwoFactorUserId());
+
+        $session->setPendingTotpSecret('ABC234');
+        self::assertSame('ABC234', $session->pendingTotpSecret());
+        $session->clearPendingTotpSecret();
+        self::assertNull($session->pendingTotpSecret());
+    }
+
     private function session(): Session
     {
         return new Session(

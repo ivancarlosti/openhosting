@@ -17,7 +17,7 @@ use RuntimeException;
 final class UserRepository implements UserStore
 {
     private const COLUMNS = 'id, username, email, password_hash, role, status,'
-        . ' failed_login_attempts, locked_until, last_login_at';
+        . ' failed_login_attempts, locked_until, last_login_at, totp_secret, totp_enabled';
 
     public function __construct(private readonly PDO $pdo)
     {
@@ -150,6 +150,18 @@ final class UserRepository implements UserStore
     {
         $statement = $this->pdo->prepare('UPDATE users SET password_hash = :password_hash WHERE id = :id');
         $statement->execute(['password_hash' => $passwordHash, 'id' => $userId]);
+    }
+
+    public function setTotp(int $userId, ?string $secret, bool $enabled): void
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE users SET totp_secret = :secret, totp_enabled = :enabled WHERE id = :id',
+        );
+        $statement->execute([
+            'secret' => $enabled ? $secret : null,
+            'enabled' => $enabled ? 1 : 0,
+            'id' => $userId,
+        ]);
     }
 
     private static function first(mixed $row): ?User

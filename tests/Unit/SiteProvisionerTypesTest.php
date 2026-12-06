@@ -117,6 +117,76 @@ final class SiteProvisionerTypesTest extends TestCase
         self::assertTrue($this->runner->ran('/usr/bin/systemctl restart openhosting-node.example.com.service'));
     }
 
+    public function testUpdatesANodeSitePortAndCommand(): void
+    {
+        $status = $this->provisioner->apply([
+            'domain' => 'node.example.com',
+            'siteUser' => 'node-example-com',
+            'siteType' => SiteType::NODEJS,
+            'rootDirectory' => 'public',
+            'http3' => true,
+            'password' => null,
+            'sshKeys' => [],
+            'appPort' => 3100,
+            'appCommand' => '/usr/local/bin/node index.js',
+        ], static function (string $message): void {
+        });
+
+        $site = new \OpenHosting\Site\SiteSummary(
+            domain: $status->domain,
+            siteUser: $status->siteUser,
+            siteType: $status->siteType,
+            phpVersion: $status->phpVersion,
+            rootDirectory: 'public',
+            phpFpmPort: $status->phpFpmPort,
+            http3: $status->http3,
+            appPort: $status->appPort,
+            appCommand: $status->appCommand,
+        );
+
+        $updated = $this->provisioner->update($site, [
+            'appPort' => 3110,
+            'appCommand' => '/usr/local/bin/node server.js',
+            'rootDirectory' => 'web',
+        ], static function (string $message): void {
+        });
+
+        self::assertSame(3110, $updated->appPort);
+        self::assertSame('/usr/local/bin/node server.js', $updated->appCommand);
+        self::assertStringContainsString('/home/node-example-com/htdocs/node.example.com/web', $updated->documentRoot);
+        self::assertStringContainsString('proxy_pass http://127.0.0.1:3110;', (string) file_get_contents($updated->vhostPath));
+        self::assertStringContainsString('ExecStart=/usr/local/bin/node server.js', (string) file_get_contents((string) ($updated->systemdUnit === null ? '' : $this->root . '/systemd/' . $updated->systemdUnit)));
+    }
+
+    public function testUpdatesAStaticDocumentRoot(): void
+    {
+        $status = $this->provisioner->apply([
+            'domain' => 'static.example.com',
+            'siteUser' => 'static-example-com',
+            'siteType' => SiteType::STATIC,
+            'rootDirectory' => 'public',
+            'http3' => true,
+            'password' => null,
+            'sshKeys' => [],
+        ], static function (string $message): void {
+        });
+
+        $site = new \OpenHosting\Site\SiteSummary(
+            domain: $status->domain,
+            siteUser: $status->siteUser,
+            siteType: $status->siteType,
+            phpVersion: $status->phpVersion,
+            rootDirectory: 'public',
+            http3: $status->http3,
+        );
+
+        $updated = $this->provisioner->update($site, ['rootDirectory' => 'web'], static function (string $message): void {
+        });
+
+        self::assertStringContainsString('/home/static-example-com/htdocs/static.example.com/web', $updated->documentRoot);
+        self::assertStringContainsString('root ' . $updated->documentRoot . ';', (string) file_get_contents($updated->vhostPath));
+    }
+
     public function testRejectsAReverseProxyWithoutAValidUpstream(): void
     {
         $this->expectException(RuntimeException::class);

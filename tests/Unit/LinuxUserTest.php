@@ -231,6 +231,32 @@ final class LinuxUserTest extends TestCase
         });
     }
 
+    public function testWritesSiteMetadataAndDatabaseCredentialsForOhsite(): void
+    {
+        $metadata = ['domain' => 'example.com', 'site_user' => 'example-com', 'site_type' => 'php', 'http3' => true];
+
+        $this->users->writeSiteMetadata('example-com', 'example.com', $metadata);
+        $metaPath = $this->root . '/home/example-com/.openhosting/sites/example.com.json';
+
+        self::assertFileExists($metaPath);
+        self::assertSame($metadata, json_decode((string) file_get_contents($metaPath), true));
+
+        $this->users->writeDatabaseCredentials('example-com', 'example_db', 'example_user', 'Secret-Password-123');
+        $cnfPath = $this->root . '/home/example-com/.openhosting/databases/example_db.cnf';
+
+        self::assertFileExists($cnfPath);
+        $contents = (string) file_get_contents($cnfPath);
+        self::assertStringContainsString('user=example_user', $contents);
+        self::assertStringContainsString('password=Secret-Password-123', $contents);
+        self::assertStringContainsString('database=example_db', $contents);
+
+        $this->users->removeSiteMetadata('example-com', 'example.com');
+        $this->users->removeDatabaseCredentials('example-com', 'example_db');
+
+        self::assertFileDoesNotExist($metaPath);
+        self::assertFileDoesNotExist($cnfPath);
+    }
+
     public function testComputesTheOpenSshSha256Fingerprint(): void
     {
         self::assertSame(

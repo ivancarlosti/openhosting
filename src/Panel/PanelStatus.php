@@ -47,7 +47,7 @@ final class PanelStatus
         $pdo = null;
 
         try {
-            $pdo = Connection::fromEnv($env);
+            $pdo = Connection::panel($env);
             $pdo->query('SELECT 1');
         } catch (Throwable) {
             $pdo = null;

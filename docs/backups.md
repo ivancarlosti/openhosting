@@ -4,6 +4,10 @@ rclone is the only backup backend. There is no S3 SDK, no FTP and no rsync
 target: anything rclone supports is a valid destination (S3, Backblaze B2,
 Cloudflare R2, Google Drive, SFTP, WebDAV, …).
 
+The panel metadata itself is SQLite by default, so back up
+`/opt/openhosting/shared/panel.sqlite` like any other file; the site backups
+below use `db:backup` for the MariaDB databases.
+
 ## Configuration
 
 rclone reads `/root/.config/rclone/rclone.conf`. OpenHosting stores only the

@@ -29,7 +29,7 @@ abstract class AbstractUserCommand extends Command
         try {
             $env = Env::locate(is_string($envFile) ? $envFile : null);
 
-            return new UserRepository(Connection::fromEnv($env));
+            return new UserRepository(Connection::panel($env));
         } catch (\Throwable $exception) {
             throw new RuntimeException('The panel database is not reachable: ' . $exception->getMessage());
         }

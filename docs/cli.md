@@ -4,6 +4,12 @@
 user may run through sudo, and every command validates its arguments before
 touching the system.
 
+The panel's own metadata (users, sites, sessions, settings, events) is stored in
+SQLite by default at `/opt/openhosting/shared/panel.sqlite`, like CloudPanel;
+hosted site databases are MariaDB. `PANEL_DB_ENGINE=mariadb` keeps the old
+layout. `ohctl db:migrate` picks `database/migrations/sqlite/` or
+`database/migrations/` from that key.
+
 ```
 sudo ohctl <command> [options]
 ```
@@ -435,25 +441,80 @@ sudo ohctl user:delete --username=jane --force
 Deleting the last active administrator and demoting the last active
 administrator are both refused.
 
+### `user:2fa:enable` / `user:2fa:disable`
+
+TOTP is verified after the password at sign-in. The secret is stored encrypted
+with `APP_KEY`; the panel's **2FA** page shows the `otpauth://` URI and asks for
+one code before enabling it. Root can use the CLI for enrolment or recovery.
+
+```bash
+sudo ohctl user:2fa:enable  --username=jane
+sudo ohctl user:2fa:disable --username=jane --force   # lost phone / recovery
+```
+
+### `user:site:assign` / `user:site:remove` / `user:site:list`
+
+A `site-manager` only sees and changes the sites in `user_sites`. `admin`
+continues to see every site. A site created by a `site-manager` through the
+panel is assigned to that account automatically.
+
+```bash
+sudo ohctl user:site:assign --username=jane --domain=example.com
+sudo ohctl user:site:list   --username=jane
+sudo ohctl user:site:remove --username=jane --domain=example.com
+```
+
+### `site:update:app`
+
+Changes a static, Node.js, Python or reverse-proxy site. PHP sites keep using
+`site:update:php`.
+
+```bash
+sudo ohctl site:update:app --domain=app.example.com --app-port=3100 \
+  --app-command='/usr/local/bin/node server.js' --root-directory=public --no-http3
+sudo ohctl site:update:app --domain=proxy.example.com --proxy-url=http://127.0.0.1:8080
+sudo ohctl site:update:app --domain=static.example.com --root-directory=web
+```
+
+For Node.js/Python it rewrites and restarts the systemd unit, then points the
+vhost at the new port; a rejected change restores the previous unit and vhost.
+
+### `site:vhost:show` / `site:vhost:save`
+
+The raw nginx editor. `show` prints the file; `save` reads a file or stdin,
+runs `nginx -t`, restores the previous file on failure and reloads nginx only
+after the test passes. The panel shows this editor to `admin` only.
+
+```bash
+sudo ohctl site:vhost:show --domain=example.com
+sudo ohctl site:vhost:save --domain=example.com --file=example.com.conf
+```
+
 ## Planned (phase 2 and later)
 
-* TOTP 2FA enrolment/verification.
-* Scoping a `site-manager` to the sites in `user_sites`.
-* A `site:update:app` command and vhost editor for Node.js/Python/static sites.
-* The restricted `ohsite` companion CLI for site users.
-* A panel screen for backup targets and cron jobs (the CLI already supports
-  both; the site page has database, TLS and cron cards).
+* A panel screen for backup targets (the CLI already supports them; the site
+  page has database, TLS and cron cards).
+* Password reset by e-mail and per-user API tokens.
+* Richer Node.js/Python environment management (venv, dependency install).
 
 ## Site user CLI
 
-`ohsite` is the restricted companion binary for site users. Planned for phase 2:
+`ohsite` is the restricted companion binary for a site's Linux account. It runs
+**as that site user**, never through sudo, and reads only
+`/home/<site-user>/.openhosting` metadata that `ohctl` wrote:
 
 ```bash
-ohsite site:info
-ohsite db:export --name=db --file=dump.sql
+ohsite site:info [--domain=example.com]
+ohsite db:list
+ohsite db:export --name=db [--file=backups/db.sql]
 ohsite db:import --name=db --file=dump.sql
-ohsite log:show --domain= --type=access|error
+ohsite log:show --domain=example.com --type=access|error [--lines=80]
 ```
+
+It has no access to the panel database. Database `.cnf` files are written
+`0600` under the site home, so one site user cannot read another site's
+credentials. The installer creates `/usr/local/bin/ohsite` as a wrapper around
+the current release.
 
 ## Exit codes
 

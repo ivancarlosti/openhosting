@@ -13,6 +13,7 @@ application never runs as root; every privileged action goes through `ohctl`.
 | Valkey | Cache, queues and rate limiting (RESP compatible, no Redis packages) |
 | rclone | The only backup transport |
 | `ohctl` | Root CLI, the only privileged entry point (sudo allowlisted) |
+| `ohsite` | Restricted CLI for a site Linux account: info, logs, database export/import |
 | panel | Server-rendered Twig UI in `public/index.php` + `src/Panel`, runs as the unprivileged `openhosting` user |
 | `src/Auth` | Sign-in, lockout, DB sessions and CSRF for the panel |
 | `src/System` | `sudo -n ohctl` bridge (`PrivilegedRunner` / `SudoOhctl`), the only privileged path the panel has |
@@ -30,6 +31,7 @@ application never runs as root; every privileged action goes through `ohctl`.
   current -> releases/20261205143000
   releases/
   shared/.env            root:openhosting 0640
+  shared/panel.sqlite    openhosting:openhosting 0600 (default panel metadata)
   shared/sessions/
 /etc/openhosting/
   secrets/db-root.cnf    0600
@@ -48,9 +50,24 @@ application never runs as root; every privileged action goes through `ohctl`.
   logs/<domain>.access.log, <domain>.error.log, php-error.log
   backups/
   tmp/
+  .openhosting/sites/<domain>.json      0600 metadata for `ohsite`
+  .openhosting/databases/<name>.cnf     0600 database credentials for `ohsite`
 /var/lib/openhosting/state/    installer stage markers
 /var/log/openhosting/          install, panel and per-site logs
 ```
+
+## Panel metadata database
+
+The panel's own inventory — users, sites, sessions, settings, events — lives in
+SQLite by default (`/opt/openhosting/shared/panel.sqlite`, WAL mode), the same
+split CloudPanel uses. Hosted site databases stay on MariaDB 12.3. This means a
+MariaDB crash takes database management and site DB access down, but not the
+panel login or the nginx/PHP/Node/Python sites themselves.
+
+`PANEL_DB_ENGINE=sqlite|mariadb` (`--panel-db=`) selects the store. Existing
+installations without the key keep MariaDB; new installations default to
+SQLite. `database/migrations/sqlite/` mirrors the MariaDB migrations, and
+`Connection::panel()` is the only place that chooses the driver.
 
 ## Per-site isolation
 
@@ -151,8 +168,9 @@ created by hand has no row, so the database alone cannot prove a port is free.
 | Route | Method | Behaviour |
 | --- | --- | --- |
 | `/` | `GET` | Dashboard when signed in, otherwise `302` to `/setup` (no account) or `/login` |
-| `/login` | `GET`, `POST` | Sign-in form; `401` on bad credentials, `429` while locked out, `303` to `/` on success |
+| `/login` | `GET`, `POST` | Sign-in form; when TOTP is enabled the password step stores a five-minute pending state and asks for a six-digit code; `401` on bad credentials/code, `429` while locked out, `303` to `/` on success |
 | `/logout` | `POST` | CSRF-checked; destroys the session and redirects to `/login` |
+| `/account/2fa` | `GET`, `POST` | Enrol/disable TOTP for the signed-in account; the secret is stored encrypted with `APP_KEY` |
 | `/setup` | `GET`, `POST` | Creates the first administrator; `404` as soon as one account exists |
 | `/health` | `GET` | Public JSON: version, PHP, hostname, database reachability |
 | `/sites` | `GET` | Site list read from `sites`; `admin` and `site-manager` only, `403` for `user` |
@@ -160,6 +178,8 @@ created by hand has no row, so the database alone cannot prove a port is free.
 | `/sites/new/{type}` | `GET`, `POST` | Create form / the matching `site:add:*`; `201` renders the site page once with the generated password, `422` validation, `502` CLI failure |
 | `/sites/{domain}` | `GET` | Detail page: settings, databases, TLS, cron, suspend/resume and delete |
 | `/sites/{domain}/update` | `POST` | `site:update:php` (PHP version, document root, HTTP/3); non-PHP sites answer `422` |
+| `/sites/{domain}/update-app` | `POST` | `site:update:app` for static/Node.js/Python/reverse-proxy settings |
+| `/sites/{domain}/vhost` | `GET`, `POST` | Raw vhost editor (`admin` only); save goes through `site:vhost:save` and `nginx -t` |
 | `/sites/{domain}/suspend`, `/resume` | `POST` | `site:suspend` / `site:resume` |
 | `/sites/{domain}/databases` | `POST` | `db:add` with a generated password; renders it once (`201`) |
 | `/sites/{domain}/databases-delete` | `POST` | `db:delete --force` |
@@ -303,9 +323,9 @@ administrator out.
 
 | Table | Purpose |
 | --- | --- |
-| `users` | Panel accounts, roles (`admin`, `site-manager`, `user`), TOTP, timezone, lockout |
+| `users` | Panel accounts, roles (`admin`, `site-manager`, `user`), encrypted TOTP secret, timezone, lockout |
 | `sites` | Domain, site user, type, PHP version/port, app port/command, reverse-proxy URL, root directory, `http3_enabled` |
-| `user_sites` | Which user may manage which site (role scoping is still pending) |
+| `user_sites` | Which `site-manager` may manage which site; `admin` bypasses the list |
 | `site_databases`, `database_users` | Per-site databases and their credentials (AES-256-GCM with `APP_KEY`) |
 | `certificates` | Self-signed and Let's Encrypt certificates per site |
 | `ssh_keys` | Public keys installed for panel users (site keys live in `authorized_keys`) |

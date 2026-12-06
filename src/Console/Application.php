@@ -36,7 +36,10 @@ use OpenHosting\Console\Command\SiteSslInstallCommand;
 use OpenHosting\Console\Command\SiteSslShowCommand;
 use OpenHosting\Console\Command\SiteSslSyncCertificateCommand;
 use OpenHosting\Console\Command\SiteSuspendCommand;
+use OpenHosting\Console\Command\SiteUpdateAppCommand;
 use OpenHosting\Console\Command\SiteUpdatePhpCommand;
+use OpenHosting\Console\Command\SiteVhostSaveCommand;
+use OpenHosting\Console\Command\SiteVhostShowCommand;
 use OpenHosting\Console\Command\SshKeyAddCommand;
 use OpenHosting\Console\Command\SshKeyListCommand;
 use OpenHosting\Console\Command\SshKeyRemoveCommand;
@@ -45,6 +48,11 @@ use OpenHosting\Console\Command\UserDeleteCommand;
 use OpenHosting\Console\Command\UserListCommand;
 use OpenHosting\Console\Command\UserPasswordCommand;
 use OpenHosting\Console\Command\UserRoleCommand;
+use OpenHosting\Console\Command\UserSiteAssignCommand;
+use OpenHosting\Console\Command\UserSiteListCommand;
+use OpenHosting\Console\Command\UserSiteRemoveCommand;
+use OpenHosting\Console\Command\UserTotpDisableCommand;
+use OpenHosting\Console\Command\UserTotpEnableCommand;
 use Symfony\Component\Console\Application as ConsoleApplication;
 
 /**
@@ -92,7 +100,10 @@ final class Application extends ConsoleApplication
             new SiteSslShowCommand(),
             new SiteSslSyncCertificateCommand(),
             new SiteSuspendCommand(),
+            new SiteUpdateAppCommand(),
             new SiteUpdatePhpCommand(),
+            new SiteVhostSaveCommand(),
+            new SiteVhostShowCommand(),
             new SshKeyAddCommand(),
             new SshKeyListCommand(),
             new SshKeyRemoveCommand(),
@@ -101,6 +112,11 @@ final class Application extends ConsoleApplication
             new UserListCommand(),
             new UserPasswordCommand(),
             new UserRoleCommand(),
+            new UserSiteAssignCommand(),
+            new UserSiteListCommand(),
+            new UserSiteRemoveCommand(),
+            new UserTotpDisableCommand(),
+            new UserTotpEnableCommand(),
         ]);
     }
 }

@@ -47,7 +47,7 @@ final class BackupManager
             $env = Env::locate($envFile);
 
             return new self(
-                Connection::fromEnv($env),
+                Connection::panel($env),
                 new SymfonyCommandRunner(),
                 DatabaseManager::open($envFile),
             );
@@ -258,8 +258,12 @@ final class BackupManager
             }
         }
 
-        // Keep the history useful without letting it grow forever.
-        $this->pdo->exec('DELETE FROM backup_runs WHERE finished_at IS NOT NULL AND finished_at < (NOW() - INTERVAL 90 DAY)');
+        // Keep the history useful without letting it grow forever. A literal
+        // timestamp keeps the statement portable to SQLite; only this schema is
+        // ever queried through the panel connection.
+        $threshold = gmdate('Y-m-d H:i:s', time() - (90 * 86400));
+        $prune = $this->pdo->prepare('DELETE FROM backup_runs WHERE finished_at IS NOT NULL AND finished_at < :threshold');
+        $prune->execute(['threshold' => $threshold]);
 
         return $results;
     }
@@ -367,7 +371,7 @@ final class BackupManager
     private function startRun(int $targetId, ?int $siteId): int
     {
         $statement = $this->pdo->prepare(
-            'INSERT INTO backup_runs (target_id, site_id, status, started_at) VALUES (:target_id, :site_id, \'running\', NOW())',
+            'INSERT INTO backup_runs (target_id, site_id, status, started_at) VALUES (:target_id, :site_id, \'running\', CURRENT_TIMESTAMP)',
         );
         $statement->execute(['target_id' => $targetId, 'site_id' => $siteId]);
 
@@ -377,7 +381,7 @@ final class BackupManager
     private function finishRun(int $runId, string $status, int $size, ?string $message): void
     {
         $statement = $this->pdo->prepare(
-            'UPDATE backup_runs SET status = :status, size_bytes = :size, message = :message, finished_at = NOW() WHERE id = :id',
+            'UPDATE backup_runs SET status = :status, size_bytes = :size, message = :message, finished_at = CURRENT_TIMESTAMP WHERE id = :id',
         );
         $statement->execute([
             'status' => $status,

@@ -54,7 +54,7 @@ final class UserCreateCommand extends Command
             $role = AccountValidator::assertRole($this->optionString($input, 'role', 'admin'));
             $envFile = $input->getOption('env-file');
 
-            $pdo = Connection::fromEnv(Env::locate(is_string($envFile) ? $envFile : null));
+            $pdo = Connection::panel(Env::locate(is_string($envFile) ? $envFile : null));
             $auth = new AuthService(new UserRepository($pdo));
 
             $password = $this->readPassword($input, $io);

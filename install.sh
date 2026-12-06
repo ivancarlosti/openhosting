@@ -41,6 +41,10 @@ OH_BIN="/usr/local/bin"
 OH_PHP_CLI="${OH_PHP_CLI:-8.5}"
 OH_PHP_VERSIONS="${OH_PHP_VERSIONS:-8.2 8.3 8.4 8.5 8.6}"
 OH_PANEL_PORT="${OH_PANEL_PORT:-8443}"
+# Panel metadata: SQLite by default (CloudPanel-style, survives a MariaDB
+# outage); set PANEL_DB_ENGINE=mariadb or --panel-db=mariadb to keep the
+# historical layout. Hosted site databases always stay on MariaDB.
+OH_PANEL_DB_ENGINE="${OH_PANEL_DB_ENGINE:-sqlite}"
 OH_NGINX_SOURCE="${OH_NGINX_SOURCE:-auto}"
 OH_VALKEY_SOURCE="${OH_VALKEY_SOURCE:-auto}"
 OH_SWAP="${OH_SWAP:-1}"
@@ -276,6 +280,8 @@ Options:
   --verbose            trace commands
   --no-swap            do not create a swap file
   --panel-port=PORT    panel HTTPS port (default 8443)
+  --panel-db=sqlite|mariadb
+                       panel metadata store (default sqlite, CloudPanel-style)
   --nginx=auto|distro|nginx.org
                        which nginx build to use (auto detects HTTP/3 support)
   --valkey=auto|distro|source
@@ -284,6 +290,7 @@ Options:
 
 Environment:
   DB_ENGINE            MARIADB_12.3 (default). MySQL is not supported.
+  PANEL_DB_ENGINE      sqlite (default) or mariadb, for the panel metadata only
   OPENHOSTING_VERSION  release tag or branch to deploy (default main)
   OPENHOSTING_SRC      deploy from a local checkout instead of a tarball
 EOF
@@ -297,6 +304,7 @@ parse_args() {
       --verbose)     OH_VERBOSE=1 ;;
       --no-swap)     OH_SWAP=0 ;;
       --panel-port=*) OH_PANEL_PORT="${1#*=}" ;;
+      --panel-db=*)  OH_PANEL_DB_ENGINE="${1#*=}" ;;
       --nginx=*)     OH_NGINX_SOURCE="${1#*=}" ;;
       --valkey=*)    OH_VALKEY_SOURCE="${1#*=}" ;;
       -h|--help)     usage; exit 0 ;;
@@ -304,6 +312,10 @@ parse_args() {
     esac
     shift
   done
+  case "$OH_PANEL_DB_ENGINE" in
+    sqlite|mariadb) ;;
+    *) die "PANEL_DB_ENGINE/--panel-db must be sqlite or mariadb, not '${OH_PANEL_DB_ENGINE}'." ;;
+  esac
 }
 
 mark_done() {
@@ -679,7 +691,7 @@ install_base_packages() {
 
 php_extension_candidates() {
   printf '%s\n' \
-    cli fpm common mysql curl gd mbstring intl xml zip bcmath soap opcache imagick redis readline
+    cli fpm common mysql curl gd mbstring intl xml zip bcmath soap opcache imagick redis readline sqlite3
 }
 
 install_php_versions() {
@@ -1229,13 +1241,20 @@ deploy_panel() {
 
 write_panel_config() {
   local env_file="${OH_APP_DIR}/shared/.env" app_key db_password fqdn
+  local panel_db_path="${OH_APP_DIR}/shared/panel.sqlite"
   if [[ -f "$env_file" ]]; then
     ok "Panel configuration already present at ${env_file}"
     return 0
   fi
   if is_dry_run; then
-    log "DRY-RUN: write ${env_file}"
+    log "DRY-RUN: write ${env_file} (panel metadata: ${OH_PANEL_DB_ENGINE})"
     return 0
+  fi
+  if [[ "$OH_PANEL_DB_ENGINE" == "sqlite" ]]; then
+    install -d -m 0775 "${OH_APP_DIR}/shared"
+    [[ -f "$panel_db_path" ]] || : >"$panel_db_path"
+    chown "${OH_USER}:${OH_USER}" "$panel_db_path"
+    chmod 0600 "$panel_db_path"
   fi
   app_key="$(random_password 48)"
   db_password="$(awk -F= '/^password=/{print $2; exit}' "$(panel_db_cnf)")"
@@ -1254,6 +1273,9 @@ DB_PORT=3306
 DB_DATABASE=openhosting
 DB_USERNAME=openhosting
 DB_PASSWORD=${db_password}
+
+PANEL_DB_ENGINE=${OH_PANEL_DB_ENGINE}
+PANEL_DB_PATH=${panel_db_path}
 
 VALKEY_HOST=127.0.0.1
 VALKEY_PORT=6379
@@ -2019,9 +2041,11 @@ verify_installation() {
 }
 
 print_summary() {
-  local fqdn url
+  local fqdn url panel_engine
   fqdn="$(hostname -f 2>/dev/null || hostname)"
   url="https://${fqdn}:${OH_PANEL_PORT}"
+  panel_engine="$(sed -n 's/^PANEL_DB_ENGINE=//p' "${OH_APP_DIR}/shared/.env" 2>/dev/null | tail -n 1 || true)"
+  panel_engine="${panel_engine:-${OH_PANEL_DB_ENGINE:-mariadb}}"
   printf '\n' >&2
   printf '%s%s is installed%s\n' "$c_green$c_bold" "$OH_NAME" "$c_reset" >&2
   printf '  Panel:      %s\n' "$url" >&2
@@ -2029,7 +2053,8 @@ print_summary() {
   printf '  Logs:       %s\n' "$OH_LOG_DIR" >&2
   printf '  PHP:        sites %s | panel %s\n' "${OH_PHP_VERSIONS// /, }" "$OH_PHP_CLI" >&2
   printf '  Platform:   %s %s (%s) %s\n' "$OH_OS_ID" "$OH_OS_VERSION" "$OH_OS_CODENAME" "$OH_ARCH" >&2
-  printf '  Database:   MariaDB %s\n' "$(mariadb_series)" >&2
+  printf '  Database:   MariaDB %s (site databases)\n' "$(mariadb_series)" >&2
+  printf '  Panel DB:   %s\n' "$panel_engine" >&2
   printf '  Cache:      Valkey (127.0.0.1:6379)\n' >&2
   printf '  HTTP/3:     enabled by default (443/udp), activates with a trusted certificate\n' >&2
   printf '\n' >&2

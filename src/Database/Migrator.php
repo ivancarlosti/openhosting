@@ -105,7 +105,7 @@ final class Migrator
             }
 
             $statement = $this->pdo->prepare(
-                'INSERT INTO schema_migrations (migration, checksum, applied_at) VALUES (:migration, :checksum, NOW())',
+                'INSERT INTO schema_migrations (migration, checksum, applied_at) VALUES (:migration, :checksum, CURRENT_TIMESTAMP)',
             );
             $statement->execute(['migration' => $name, 'checksum' => $checksum]);
 
@@ -228,12 +228,18 @@ final class Migrator
 
     private function ensureTable(): void
     {
-        $this->pdo->exec(
-            'CREATE TABLE IF NOT EXISTS schema_migrations (
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        $this->pdo->exec($driver === 'sqlite'
+            ? 'CREATE TABLE IF NOT EXISTS schema_migrations (
+                migration TEXT NOT NULL PRIMARY KEY,
+                checksum TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )'
+            : 'CREATE TABLE IF NOT EXISTS schema_migrations (
                 migration VARCHAR(191) NOT NULL PRIMARY KEY,
                 checksum CHAR(64) NOT NULL,
                 applied_at DATETIME NOT NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
-        );
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci', );
     }
 }

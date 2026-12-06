@@ -44,7 +44,7 @@ final class SiteController
     private const READ_METHODS = ['GET', 'HEAD'];
 
     /** @var list<string> */
-    private const ACTIONS = ['update', 'suspend', 'resume', 'delete', 'databases', 'databases-delete', 'ssl', 'crons', 'crons-delete'];
+    private const ACTIONS = ['update', 'update-app', 'suspend', 'resume', 'delete', 'databases', 'databases-delete', 'ssl', 'crons', 'crons-delete'];
 
     public function __construct(
         private readonly View $view,
@@ -129,6 +129,18 @@ final class SiteController
                 : $this->view->methodNotAllowed(['POST']);
         }
 
+        if ($count === 3 && $segments[2] === 'vhost') {
+            if (in_array($method, self::READ_METHODS, true)) {
+                return $this->vhostForm($user, $segments[1]);
+            }
+
+            if ($method === 'POST') {
+                return $this->saveVhost($user, $segments[1], $post, $ipAddress);
+            }
+
+            return $this->view->methodNotAllowed(['GET', 'HEAD', 'POST']);
+        }
+
         if ($count === 3) {
             if (!in_array($segments[2], self::ACTIONS, true)) {
                 return null;
@@ -146,11 +158,15 @@ final class SiteController
 
     private function index(User $user): PanelResponse
     {
+        $sites = $user->role === 'admin'
+            ? $this->catalog->all()
+            : $this->catalog->allForUser($user->id);
+
         return $this->view->render('sites.html.twig', $this->page($user, [
             'title' => 'Sites',
             'sites' => array_map(
                 static fn (SiteSummary $site): array => $site->toContext(),
-                $this->catalog->all(),
+                $sites,
             ),
         ]));
     }
@@ -168,6 +184,13 @@ final class SiteController
 
         if ($site === null) {
             return $this->view->notFound('/sites/' . $domain);
+        }
+
+        if ($this->isScoped($user) && !$this->catalog->canManage($user->id, $domain)) {
+            return $this->view->forbidden(sprintf(
+                'The site %s is not assigned to your account; ask an administrator to assign it.',
+                $domain,
+            ));
         }
 
         return $this->renderSite($user, $site);
@@ -310,6 +333,8 @@ final class SiteController
             return PanelResponse::redirect('/sites', 303);
         }
 
+        $this->assignToManager($user, $site);
+
         // No redirect: the generated password is rendered exactly once, and a
         // flash would keep it in the session instead.
         return $this->renderSite($user, $site, [], 201, [
@@ -328,12 +353,20 @@ final class SiteController
             return $this->view->notFound('/sites/' . $domain);
         }
 
+        if ($this->isScoped($user) && !$this->catalog->canManage($user->id, $domain)) {
+            return $this->view->forbidden(sprintf(
+                'The site %s is not assigned to your account; ask an administrator to assign it.',
+                $domain,
+            ));
+        }
+
         if (!$this->csrfAccepts($post)) {
             return $this->renderSite($user, $site, [Csrf::failureMessage()], 400);
         }
 
         return match ($action) {
             'update' => $this->update($user, $site, $post, $ipAddress),
+            'update-app' => $this->updateApplication($user, $site, $post, $ipAddress),
             'suspend' => $this->setSuspended($user, $site, true, $ipAddress),
             'resume' => $this->setSuspended($user, $site, false, $ipAddress),
             'databases' => $this->createDatabase($user, $site, $post, $ipAddress),
@@ -587,6 +620,160 @@ final class SiteController
         $this->session->flash('info', sprintf('%s now runs PHP %s.', $site->domain, $phpVersion));
 
         return PanelResponse::redirect('/sites/' . $site->domain, 303);
+    }
+
+    /**
+     * @param array<string, mixed> $post
+     */
+    private function updateApplication(User $user, SiteSummary $site, array $post, ?string $ipAddress): PanelResponse
+    {
+        if ($site->isPhp()) {
+            return $this->renderSite($user, $site, ['PHP sites use the PHP settings form above.'], 422);
+        }
+
+        $arguments = ['--domain=' . $site->domain];
+        $changed = false;
+        $rootDirectory = trim($this->string($post['root_directory'] ?? null) ?? '');
+
+        if ($rootDirectory !== '' && $rootDirectory !== $site->rootDirectory) {
+            $arguments[] = '--root-directory=' . $rootDirectory;
+            $changed = true;
+        }
+
+        $http3 = ($post['http3'] ?? null) === '1';
+
+        if ($http3 !== $site->http3) {
+            $arguments[] = $http3 ? '--http3' : '--no-http3';
+            $changed = true;
+        }
+
+        if ($site->isApplication()) {
+            $appPort = trim($this->string($post['app_port'] ?? null) ?? '');
+
+            if ($appPort !== '' && (int) $appPort !== $site->appPort) {
+                $arguments[] = '--app-port=' . $appPort;
+                $changed = true;
+            }
+
+            $appCommand = trim($this->string($post['app_command'] ?? null) ?? '');
+
+            if ($appCommand !== '' && $appCommand !== $site->appCommand) {
+                $arguments[] = '--app-command=' . $appCommand;
+                $changed = true;
+            }
+        }
+
+        if ($site->siteType === SiteType::REVERSE_PROXY) {
+            $proxyUrl = trim($this->string($post['proxy_url'] ?? null) ?? '');
+
+            if ($proxyUrl !== '' && $proxyUrl !== $site->reverseProxyUrl) {
+                $arguments[] = '--proxy-url=' . $proxyUrl;
+                $changed = true;
+            }
+        }
+
+        if (!$changed) {
+            $this->session->flash('info', sprintf('Nothing changed for %s.', $site->domain));
+
+            return PanelResponse::redirect('/sites/' . $site->domain, 303);
+        }
+
+        $result = $this->privileged->run('site:update:app', $arguments);
+
+        if (!$result->successful()) {
+            return $this->renderSite($user, $site, [$this->failure('change', $site->domain, $result)], 502);
+        }
+
+        $this->events?->record(
+            'site.update',
+            sprintf('Site %s was changed from the panel by "%s".', $site->domain, $user->username),
+            ['domain' => $site->domain, 'arguments' => implode(' ', $arguments)],
+            $user->id,
+            $ipAddress,
+        );
+
+        $this->session->flash('info', sprintf('%s updated.', $site->domain));
+
+        return PanelResponse::redirect('/sites/' . $site->domain, 303);
+    }
+
+    private function vhostForm(User $user, string $domain): PanelResponse
+    {
+        $site = $this->findSite($domain);
+
+        if ($site === null) {
+            return $this->view->notFound('/sites/' . $domain);
+        }
+
+        if (!$user->isAdmin()) {
+            return $this->view->forbidden('Only an administrator may edit a raw nginx vhost.');
+        }
+
+        $result = $this->privileged->run('site:vhost:show', ['--domain=' . $site->domain]);
+
+        if (!$result->successful()) {
+            return $this->renderVhost($user, $site, '', [$this->failure('read the vhost of', $site->domain, $result)], 502);
+        }
+
+        return $this->renderVhost($user, $site, $result->output, []);
+    }
+
+    /**
+     * @param array<string, mixed> $post
+     */
+    private function saveVhost(User $user, string $domain, array $post, ?string $ipAddress): PanelResponse
+    {
+        $site = $this->findSite($domain);
+
+        if ($site === null) {
+            return $this->view->notFound('/sites/' . $domain);
+        }
+
+        if (!$user->isAdmin()) {
+            return $this->view->forbidden('Only an administrator may edit a raw nginx vhost.');
+        }
+
+        if (!$this->csrfAccepts($post)) {
+            return $this->renderVhost($user, $site, $this->string($post['vhost'] ?? null) ?? '', [Csrf::failureMessage()], 400);
+        }
+
+        $contents = $this->string($post['vhost'] ?? null) ?? '';
+
+        if (trim($contents) === '') {
+            return $this->renderVhost($user, $site, $contents, ['The vhost must not be empty.'], 422);
+        }
+
+        $result = $this->privileged->run('site:vhost:save', ['--domain=' . $site->domain], $contents);
+
+        if (!$result->successful()) {
+            return $this->renderVhost($user, $site, $contents, [$this->failure('save the vhost of', $site->domain, $result)], 502);
+        }
+
+        $this->events?->record(
+            'site.vhost.save',
+            sprintf('The vhost of %s was edited from the panel by "%s".', $site->domain, $user->username),
+            ['domain' => $site->domain],
+            $user->id,
+            $ipAddress,
+            'warning',
+        );
+
+        $this->session->flash('info', sprintf('Vhost of %s saved and nginx reloaded.', $site->domain));
+
+        return PanelResponse::redirect('/sites/' . $site->domain, 303);
+    }
+
+    /**
+     * @param list<string> $errors
+     */
+    private function renderVhost(User $user, SiteSummary $site, string $contents, array $errors, int $status = 200): PanelResponse
+    {
+        return $this->view->render('site-vhost.html.twig', $this->page($user, [
+            'title' => 'Vhost of ' . $site->domain,
+            'site' => $site->toContext(),
+            'contents' => $contents,
+            'errors' => $errors,
+        ]), $status);
     }
 
     private function setSuspended(User $user, SiteSummary $site, bool $suspend, ?string $ipAddress): PanelResponse
@@ -854,6 +1041,8 @@ final class SiteController
             return PanelResponse::redirect('/sites', 303);
         }
 
+        $this->assignToManager($user, $site);
+
         return $this->renderSite($user, $site, [], 201, [
             'credentials' => ['site_user' => $siteUser, 'password' => $password],
         ]);
@@ -974,6 +1163,8 @@ final class SiteController
             return PanelResponse::redirect('/sites', 303);
         }
 
+        $this->assignToManager($user, $site);
+
         return $this->renderSite($user, $site, [], 201, [
             'credentials' => ['site_user' => $siteUser, 'password' => $password],
         ]);
@@ -1086,6 +1277,31 @@ final class SiteController
             static fn ($database): array => $database->toContext(),
             $databases,
         );
+    }
+
+    private function isScoped(User $user): bool
+    {
+        return $user->role === 'site-manager';
+    }
+
+    private function assignToManager(User $user, SiteSummary $site): void
+    {
+        if (!$this->isScoped($user)) {
+            return;
+        }
+
+        try {
+            $this->catalog->assignUser($user->id, $site->domain);
+        } catch (\Throwable $exception) {
+            $this->events?->record(
+                'site.assign.failed',
+                sprintf('The new site %s could not be assigned to "%s".', $site->domain, $user->username),
+                ['domain' => $site->domain, 'error' => $exception->getMessage()],
+                $user->id,
+                null,
+                'warning',
+            );
+        }
     }
 
     private function findSite(string $domain): ?SiteSummary

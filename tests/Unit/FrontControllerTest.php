@@ -9,7 +9,9 @@ use DateTimeZone;
 use OpenHosting\Auth\AuthService;
 use OpenHosting\Auth\PasswordHasher;
 use OpenHosting\Auth\Session;
+use OpenHosting\Auth\Totp;
 use OpenHosting\Auth\User;
+use OpenHosting\Database\CredentialCipher;
 use OpenHosting\Panel\FrontController;
 use OpenHosting\Panel\PanelStatus;
 use OpenHosting\Tests\Support\ArraySessionStorage;
@@ -278,6 +280,41 @@ final class FrontControllerTest extends TestCase
      *
      * @return array<string, mixed>
      */
+    public function testATotpAccountNeedsTheSecondFactorBeforeTheSessionIsAuthenticated(): void
+    {
+        $user = $this->account();
+        $secret = Totp::generateSecret();
+        $auth = new AuthService(
+            $this->users,
+            new PasswordHasher(),
+            fn (): DateTimeImmutable => $this->now,
+            new CredentialCipher(str_repeat('k', 32)),
+        );
+        $auth->enableTotp($user->id, $secret, Totp::code($secret, $this->now->getTimestamp()));
+
+        $first = $this->controller($auth)->handle('POST', '/login', $this->credentials(self::PASSWORD));
+
+        self::assertSame(200, $first->status);
+        self::assertStringContainsString('Two-factor authentication', $first->body);
+        self::assertFalse($this->session->isAuthenticated());
+
+        $wrong = $this->controller($auth)->handle('POST', '/login', [
+            '_token' => $this->session->csrfToken(),
+            'otp' => '000000',
+        ]);
+
+        self::assertSame(401, $wrong->status);
+        self::assertFalse($this->session->isAuthenticated());
+
+        $good = $this->controller($auth)->handle('POST', '/login', [
+            '_token' => $this->session->csrfToken(),
+            'otp' => Totp::code($secret, $this->now->getTimestamp()),
+        ]);
+
+        self::assertSame(303, $good->status);
+        self::assertTrue($this->session->isAuthenticated());
+    }
+
     private function credentials(string $password, array $post = []): array
     {
         return $post + [

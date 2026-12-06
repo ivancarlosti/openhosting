@@ -137,9 +137,10 @@ only to `~/.ssh/authorized_keys` (0600, owned by the site user).
 - Per-IP throttling is the fail2ban dashboard jail (`POST` + `401/403/429`), not
   Valkey: see `plans/2026-12-05-fail2ban-jails-and-panel-endpoint.md`. A
   Valkey-backed limiter is deferred until a Redis client is a real dependency.
-- TOTP 2FA is **not** implemented yet. The schema already carries
-  `users.totp_secret` / `totp_enabled`, and `docs/authentication.md` records what
-  is missing.
+- TOTP 2FA is implemented: the secret is encrypted with `APP_KEY` (AES-256-GCM),
+  verification is RFC 6238 SHA-1 with a ±1-step window, a first-factor success
+  only stores a five-minute pending id, and TOTP failures share the password
+  lockout. Recovery is `ohctl user:2fa:disable` as root.
 
 ## Secrets
 
@@ -148,6 +149,8 @@ only to `~/.ssh/authorized_keys` (0600, owned by the site user).
 | MariaDB root | `/etc/openhosting/secrets/db-root.cnf` | 0600 root |
 | Panel database user | `/etc/openhosting/secrets/db-panel.cnf` | 0600 root |
 | Panel `.env` | `/opt/openhosting/shared/.env` | 0640 root:openhosting |
+| Panel SQLite metadata | `/opt/openhosting/shared/panel.sqlite` | 0600 openhosting (WAL sidecars in the same directory) |
+| Site metadata / DB `.cnf` | `/home/<site-user>/.openhosting/` | 0700 dir, 0600 files, owned by the site user |
 | Panel TLS key | `/etc/openhosting/ssl/panel.key` | 0600 root |
 | Site TLS keys | `/etc/openhosting/ssl/sites/<domain>.key` | 0600 root |
 | ACME webroot | `/var/lib/openhosting/acme` | 0755 root (write: none for the panel) |

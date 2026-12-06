@@ -466,6 +466,82 @@ final class LinuxUser
         return $this->homeDirectory($siteUser) . '/.ssh/authorized_keys';
     }
 
+    /**
+     * Small JSON files the restricted `ohsite` CLI can read without access to
+     * the panel database. They contain no secrets.
+     *
+     * @param array<string, string|int|bool|null> $metadata
+     */
+    public function writeSiteMetadata(string $siteUser, string $domain, array $metadata): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $domain = DomainValidator::assertDomain($domain);
+        $directory = $this->homeDirectory($siteUser) . '/.openhosting/sites';
+        $this->ensureDirectory($directory, 0700);
+        $path = $directory . '/' . $domain . '.json';
+        $temporary = $path . '.tmp';
+
+        if (@file_put_contents($temporary, json_encode($metadata, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)) === false) {
+            throw new RuntimeException(sprintf('Unable to write "%s".', $temporary));
+        }
+
+        chmod($temporary, 0600);
+
+        if (!@rename($temporary, $path)) {
+            @unlink($temporary);
+
+            throw new RuntimeException(sprintf('Unable to move "%s" into place.', $temporary));
+        }
+
+        $this->run(
+            [$this->chown, '-R', $siteUser . ':' . $siteUser, $this->homeDirectory($siteUser) . '/.openhosting'],
+            sprintf('hand the site metadata to "%s"', $siteUser),
+        );
+    }
+
+    public function removeSiteMetadata(string $siteUser, string $domain): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $domain = DomainValidator::assertDomain($domain);
+        @unlink($this->homeDirectory($siteUser) . '/.openhosting/sites/' . $domain . '.json');
+    }
+
+    public function writeDatabaseCredentials(string $siteUser, string $database, string $username, string $password): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $database = DomainValidator::assertDatabaseName($database);
+        $username = DomainValidator::assertDatabaseName($username);
+        $directory = $this->homeDirectory($siteUser) . '/.openhosting/databases';
+        $this->ensureDirectory($directory, 0700);
+        $path = $directory . '/' . $database . '.cnf';
+        $temporary = $path . '.tmp';
+        $contents = sprintf("[client]\nuser=%s\npassword=%s\nhost=127.0.0.1\ndatabase=%s\n", $username, $password, $database);
+
+        if (@file_put_contents($temporary, $contents) === false) {
+            throw new RuntimeException(sprintf('Unable to write "%s".', $temporary));
+        }
+
+        chmod($temporary, 0600);
+
+        if (!@rename($temporary, $path)) {
+            @unlink($temporary);
+
+            throw new RuntimeException(sprintf('Unable to move "%s" into place.', $temporary));
+        }
+
+        $this->run(
+            [$this->chown, '-R', $siteUser . ':' . $siteUser, $this->homeDirectory($siteUser) . '/.openhosting'],
+            sprintf('hand the database credentials to "%s"', $siteUser),
+        );
+    }
+
+    public function removeDatabaseCredentials(string $siteUser, string $database): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $database = DomainValidator::assertDatabaseName($database);
+        @unlink($this->homeDirectory($siteUser) . '/.openhosting/databases/' . $database . '.cnf');
+    }
+
     public function installSshKey(string $siteUser, string $key): void
     {
         $siteUser = DomainValidator::assertSiteUser($siteUser);

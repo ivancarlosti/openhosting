@@ -130,6 +130,48 @@ final class SiteControllerTest extends TestCase
 
 
 
+    public function testASiteManagerOnlySeesAssignedSites(): void
+    {
+        $this->signIn('site-manager');
+        $user = $this->users->findByLogin('operator');
+        $this->catalog->create('assigned.example.com', 'assigned-user');
+        $this->catalog->create('other.example.com', 'other-user');
+        self::assertNotNull($user);
+        $this->catalog->assignUser($user->id, 'assigned.example.com');
+
+        $response = $this->controller()->handle('GET', '/sites');
+
+        self::assertSame(200, $response->status);
+        self::assertStringContainsString('assigned.example.com', $response->body);
+        self::assertStringNotContainsString('other.example.com', $response->body);
+    }
+
+    public function testASiteManagerCannotOpenAnUnassignedSite(): void
+    {
+        $this->signIn('site-manager');
+        $this->catalog->create('other.example.com', 'other-user');
+
+        $response = $this->controller()->handle('GET', '/sites/other.example.com');
+
+        self::assertSame(403, $response->status);
+        self::assertStringContainsString('not assigned', $response->body);
+    }
+
+    public function testASiteManagerCreatingASiteGetsItAssigned(): void
+    {
+        $this->signIn('site-manager');
+        $this->fakeOhctl();
+        $user = $this->users->findByLogin('operator');
+        self::assertNotNull($user);
+
+        $response = $this->controller()->handle('POST', '/sites/new/php', $this->form([
+            'domain' => 'new.example.com',
+        ]));
+
+        self::assertSame(201, $response->status);
+        self::assertTrue($this->catalog->canManage($user->id, 'new.example.com'));
+    }
+
     public function testTheListRendersEverySite(): void
     {
         $this->signIn();
@@ -737,6 +779,56 @@ final class SiteControllerTest extends TestCase
         self::assertSame('cron:delete', $this->privileged->last()['command']);
         self::assertStringContainsString('--id=7', $this->privileged->lastArguments());
         self::assertStringContainsString('--force', $this->privileged->lastArguments());
+    }
+
+    public function testUpdatingANonPhpSiteRunsSiteUpdateApp(): void
+    {
+        $this->signIn();
+        $this->catalog->put(new SiteSummary(
+            domain: 'static.example.com',
+            siteUser: 'static-user',
+            siteType: 'static',
+            phpVersion: null,
+            rootDirectory: 'public',
+            phpFpmPort: null,
+        ));
+
+        $response = $this->controller()->handle('POST', '/sites/static.example.com/update-app', $this->form([
+            'root_directory' => 'web',
+            'http3' => '1',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('site:update:app', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=static.example.com', $this->privileged->lastArguments());
+        self::assertStringContainsString('--root-directory=web', $this->privileged->lastArguments());
+    }
+
+    public function testTheRawVhostEditorIsAdminOnly(): void
+    {
+        $this->signIn('site-manager');
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('GET', '/sites/example.com/vhost');
+
+        self::assertSame(403, $response->status);
+        self::assertStringContainsString('administrator', $response->body);
+    }
+
+    public function testSavingAVhostSendsTheFileOnStdin(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+        $vhost = "server {\n    server_name example.com;\n}\n";
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/vhost', $this->form([
+            'vhost' => $vhost,
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('site:vhost:save', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=example.com', $this->privileged->lastArguments());
+        self::assertSame($vhost, $this->privileged->last()['input']);
     }
 
     public function testRequestingACertificateFromTheSitePageRunsTheSslCommand(): void

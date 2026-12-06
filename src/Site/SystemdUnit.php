@@ -33,6 +33,19 @@ final class SystemdUnit
         return rtrim($this->directory, '/') . '/' . $this->assertUnitName($unitName);
     }
 
+    public function contents(string $unitName): ?string
+    {
+        $path = $this->path($unitName);
+
+        if (!is_file($path)) {
+            return null;
+        }
+
+        $contents = @file_get_contents($path);
+
+        return $contents === false ? null : $contents;
+    }
+
     /**
      * Write, enable and start (or restart) one unit. A rejected unit is removed
      * again so a failed site add does not leave a broken service behind.

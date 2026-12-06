@@ -30,7 +30,7 @@ final class PanelConfig
     public static function open(?string $envFile = null): ?self
     {
         try {
-            return new self(Connection::fromEnv(Env::locate($envFile)));
+            return new self(Connection::panel(Env::locate($envFile)));
         } catch (Throwable) {
             return null;
         }
@@ -54,10 +54,23 @@ final class PanelConfig
 
     public function set(string $name, ?string $value): void
     {
-        $statement = $this->pdo->prepare(
-            'INSERT INTO settings (name, value) VALUES (:name, :value) ON DUPLICATE KEY UPDATE value = VALUES(value)',
-        );
-        $statement->execute(['name' => $name, 'value' => $value]);
+        // Portable update-then-insert: SQLite has no ON DUPLICATE KEY UPDATE.
+        $update = $this->pdo->prepare('UPDATE settings SET value = :value WHERE name = :name');
+        $update->execute(['name' => $name, 'value' => $value]);
+
+        if ($update->rowCount() > 0) {
+            return;
+        }
+
+        $exists = $this->pdo->prepare('SELECT 1 FROM settings WHERE name = :name');
+        $exists->execute(['name' => $name]);
+
+        if ($exists->fetchColumn() !== false) {
+            return;
+        }
+
+        $insert = $this->pdo->prepare('INSERT INTO settings (name, value) VALUES (:name, :value)');
+        $insert->execute(['name' => $name, 'value' => $value]);
     }
 
     public function setDomain(string $domain, ?string $email, PanelDomainStatus $status): void

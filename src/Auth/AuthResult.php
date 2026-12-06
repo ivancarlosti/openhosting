@@ -20,6 +20,8 @@ final class AuthResult
 
     private const STATUS_LOCKED = 'locked';
 
+    private const STATUS_TOTP = 'totp';
+
     private function __construct(
         public readonly string $status,
         public readonly ?User $user = null,
@@ -42,6 +44,11 @@ final class AuthResult
         return new self(self::STATUS_LOCKED, null, $until);
     }
 
+    public static function totpRequired(User $user): self
+    {
+        return new self(self::STATUS_TOTP, $user);
+    }
+
     public function isSuccess(): bool
     {
         return $this->status === self::STATUS_SUCCESS;
@@ -50,6 +57,11 @@ final class AuthResult
     public function isLocked(): bool
     {
         return $this->status === self::STATUS_LOCKED;
+    }
+
+    public function isTotpRequired(): bool
+    {
+        return $this->status === self::STATUS_TOTP;
     }
 
     /**

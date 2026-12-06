@@ -34,8 +34,10 @@ method, a URI and a `$_POST`-shaped array, and returns a `PanelResponse`.
 | --- | --- |
 | `FrontControllerTest` | `/` redirects to `/setup` (no account) or `/login`; the sign-in form renders with a CSRF token; a correct password stores the session and `303`s to `/`; a wrong one answers `401` with the generic message; a missing token answers `400`; five failures answer `429`; `/setup` creates the first admin, rejects weak or mismatched passwords (`422`) and `404`s afterwards; `/logout` needs the token and destroys the session; `/health` is public JSON; unknown paths `404`; `DELETE /` and `GET /logout` answer `405` + `Allow`; a `null` `AuthService` (database down) answers `503` while `/health` stays `200` |
 | `SiteControllerTest` | `/sites` list (ordering, empty state), the six-type chooser, the PHP and static create forms, `201` create with the password rendered once, the exact `ohctl` argv and the password on stdin, `--no-http3`, validation failures (`422`), CSRF `400`, CLI failure `502`, timeout `124` and "sudo refused" messages, detail page, `404`, update + `303` flash, suspend/resume, database create/delete, certificate request and cron add/delete argv, delete with and without `--delete-site-user`, the shared-account guard, and `GET` rejected (`405`) on every action route |
-| `AuthServiceTest` | failure counter, `401`-equivalent result, five failures → 15-minute lock, correct password refused while locked, recovery after the lock, an expired lock starting a fresh window, unknown/disabled accounts, legacy bcrypt hash rehashed on sign-in, first-admin creation |
-| `SessionTest` | 2-hour idle and 12-hour absolute timeouts, the 30-minute id rotation, id regeneration at sign-in, flash messages, `expiresAt()` |
+| `AuthServiceTest` | failure counter, `401`-equivalent result, five failures → 15-minute lock, correct password refused while locked, recovery after the lock, an expired lock starting a fresh window, unknown/disabled accounts, legacy bcrypt hash rehashed on sign-in, first-admin creation, TOTP-required first factor, correct/wrong TOTP and encrypted secret |
+| `TotpTest` | RFC 6238 SHA-1 vectors, ±1-step window, base32 round-trip and `otpauth://` URI |
+| `SqliteMigrationsTest` | the SQLite panel schema migrates and `SiteRepository`/`PanelConfig` work on it |
+| `SessionTest` | 2-hour idle and 12-hour absolute timeouts, the 30-minute id rotation, id regeneration at sign-in, flash messages, pending TOTP expiry, `expiresAt()` |
 | `SessionStoreTest` (SQLite) | insert then update without a duplicate key, `user_id`/`ip`/`user_agent` binding, `validateId`, `updateTimestamp`, garbage collection |
 | `UserRepositoryTest` (SQLite) | create/find by id, username and e-mail, UTC lock timestamps, reset on success, hash update, duplicate rejection |
 | `CsrfTest`, `PasswordPolicyTest`, `AccountValidatorTest`, `PanelStatusTest` | token comparison, password/username/role rules, the status object the views render |
@@ -177,9 +179,11 @@ end to end against a recording
 - ports skip both `sites.php_fpm_port` values and `ss -ltn` listeners, survive an
   unavailable `ss`, and fail with a clear message when the range is exhausted
 
-`SiteProvisionerTypesTest` covers static and Node.js provisioning: no PHP pool
-for static, ACLs for the nginx worker, a rendered systemd unit and the proxy
-vhost, plus the proxy URL/application command validators.
+`SiteProvisionerTypesTest` covers static, Node.js and Python provisioning: no
+PHP pool for static, ACLs for the nginx worker, a rendered systemd unit and the
+proxy vhost, `site:update:app` port/command/root changes, plus the proxy
+URL/application command validators. `LinuxUserTest` also covers the
+`.openhosting` metadata and database `.cnf` files that `ohsite` reads.
 `CredentialCipherTest` proves database passwords round-trip, use a fresh nonce
 and reject tampering or a changed `APP_KEY`. `CronExpressionTest` and
 `CronManagerTest` cover the five-field matcher, cron file rendering as the site
