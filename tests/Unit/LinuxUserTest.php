@@ -8,6 +8,7 @@ use InvalidArgumentException;
 use OpenHosting\Site\LinuxUser;
 use OpenHosting\System\CommandResult;
 use OpenHosting\Tests\Support\RecordingCommandRunner;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 
@@ -177,6 +178,92 @@ final class LinuxUserTest extends TestCase
         $this->expectExceptionMessage('valid OpenSSH public key');
 
         $this->users->installSshKey('example-com', 'not-a-key');
+    }
+
+    public function testDeletesTheAccountWithItsHomeOnlyWhenThatIsRequested(): void
+    {
+        $this->defineAccount('example-com', 1001);
+        $messages = [];
+
+        $this->users->remove('example-com', true, function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertTrue($this->runner->ran('/usr/sbin/userdel --remove example-com'));
+        self::assertSame(1, $this->userdelCount());
+        self::assertStringContainsString('and its home directory', implode("\n", $messages));
+    }
+
+    public function testKeepsTheHomeDirectoryWhenItIsNotRequested(): void
+    {
+        $this->defineAccount('example-com', 1001);
+        $messages = [];
+
+        $this->users->remove('example-com', false, function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertTrue($this->runner->ran('/usr/sbin/userdel example-com'));
+        self::assertFalse($this->runner->ran('/usr/sbin/userdel --remove'));
+        self::assertStringNotContainsString('home directory', implode("\n", $messages));
+    }
+
+    public function testDeletingAMissingAccountChangesNothing(): void
+    {
+        $messages = [];
+
+        $this->users->remove('example-com', true, function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertSame(0, $this->userdelCount());
+        self::assertStringContainsString('nothing to delete', implode("\n", $messages));
+    }
+
+    public function testRefusesToDeleteAnAccountItWouldNotAdopt(): void
+    {
+        $this->defineAccount('root-like', 0);
+
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('system account');
+
+        $this->users->remove('root-like', true, static function (string $message): void {
+        });
+    }
+
+    #[DataProvider('publicKeys')]
+    public function testRecognisesOpenSshPublicKeys(string $line, bool $expected): void
+    {
+        self::assertSame($expected, LinuxUser::isValidPublicKey($line));
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function publicKeys(): iterable
+    {
+        yield 'ed25519 with a comment' => [self::KEY, true];
+        yield 'rsa' => ['ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQ admin@example', true];
+        yield 'ecdsa' => ['ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY= admin@example', true];
+        yield 'security key' => ['sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29t admin@example', true];
+        yield 'surrounding whitespace' => ['  ' . self::KEY . '  ', true];
+        yield 'not a type at all' => ['just some text', false];
+        yield 'missing the key material' => ['ssh-ed25519', false];
+        yield 'a shell command smuggled into a key' => ['ssh-ed25519 $(rm -rf /) admin@example', false];
+        yield 'empty' => ['', false];
+    }
+
+    private function userdelCount(): int
+    {
+        $count = 0;
+
+        foreach ($this->runner->commands as $command) {
+            if (($command[0] ?? '') === '/usr/sbin/userdel') {
+                $count++;
+            }
+        }
+
+        return $count;
     }
 
     /**

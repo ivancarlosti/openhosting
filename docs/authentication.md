@@ -97,6 +97,25 @@ Referrer-Policy: same-origin
 which is why `public/assets/panel.css` is the only stylesheet and there is no
 inline JavaScript anywhere in the panel.
 
+## Roles
+
+`users.role` is `admin`, `site-manager` or `user`, and it now gates screens
+instead of only decorating the topbar:
+
+| Role | `/sites` | Dashboard |
+| --- | --- | --- |
+| `admin` | list, create, update, suspend/resume, delete | yes |
+| `site-manager` | same as `admin` | yes |
+| `user` | `403` with a message naming the role that is needed | yes |
+
+The role check runs before the site router looks at the path, so a `/sites/...`
+URL a `user` may not see answers `403` and not `404` — it never leaks whether a
+domain exists. Every mutation additionally requires the CSRF token, and the
+create/update/delete forms carry it in a hidden field.
+
+Scoping a `site-manager` to the sites listed in `user_sites` is **not**
+implemented: any `site-manager` may manage every site.
+
 ## Not implemented yet
 
 * **TOTP 2FA.** `users.totp_secret` and `users.totp_enabled` exist, but there is
@@ -107,6 +126,6 @@ inline JavaScript anywhere in the panel.
   update) away.
 * **Valkey-backed per-IP rate limiting.** Per-IP abuse is handled by the
   fail2ban dashboard jail; per-account abuse by the lockout above.
-* **Roles in the UI.** `users.role` is stored (`admin`, `site-manager`, `user`)
-  and shown in the topbar, but every signed-in account sees the same page until
-  there is more than one page.
+* **Roles in the UI.** Roles are enforced on the `/sites` screens (see above) and
+  shown in the topbar, but a `site-manager` is not yet scoped to `user_sites` and
+  there are no per-site permissions beyond the role gate.

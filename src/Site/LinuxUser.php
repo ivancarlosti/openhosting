@@ -32,6 +32,7 @@ final class LinuxUser
         private readonly string $shell = '/bin/bash',
         private readonly string $useradd = '/usr/sbin/useradd',
         private readonly string $usermod = '/usr/sbin/usermod',
+        private readonly string $userdel = '/usr/sbin/userdel',
         private readonly string $chpasswd = '/usr/sbin/chpasswd',
         private readonly string $chown = '/usr/bin/chown',
         private readonly string $getent = '/usr/bin/getent',
@@ -192,6 +193,51 @@ final class LinuxUser
     }
 
     /**
+     * Delete the account, optionally with its home directory.
+     *
+     * The same gate as `create()` applies: an account this class would refuse to
+     * adopt may not be deleted either, so a typo in a domain can never reach
+     * `root`, a service account or a home that belongs to someone else.
+     *
+     * @param callable(string):void $log
+     */
+    public function remove(string $siteUser, bool $deleteHome, callable $log): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+
+        if (!$this->exists($siteUser)) {
+            $log(sprintf('The site user "%s" does not exist; nothing to delete.', $siteUser));
+
+            return;
+        }
+
+        $this->assertUsable($siteUser);
+
+        $command = [$this->userdel];
+
+        if ($deleteHome) {
+            // --remove deletes the home only when the account really owns it, so
+            // an unexpected path is left alone instead of being wiped.
+            $command[] = '--remove';
+        }
+
+        $command[] = $siteUser;
+
+        $this->run(
+            $command,
+            $deleteHome
+                ? sprintf('delete the site user "%s" with its home directory', $siteUser)
+                : sprintf('delete the site user "%s"', $siteUser),
+        );
+
+        $log(sprintf(
+            'Deleted the site user "%s"%s.',
+            $siteUser,
+            $deleteHome ? ' and its home directory' : '',
+        ));
+    }
+
+    /**
      * Home skeleton for a site: `htdocs/<domain>/<root-directory>`, `logs`,
      * `tmp` and `backups`, owned by the site user, with a 0700 home so the uid
      * boundary is real and not just cosmetic.
@@ -219,12 +265,69 @@ final class LinuxUser
         return $documentRoot;
     }
 
+    /**
+     * Give an existing site a document root that is not there yet.
+     *
+     * A changed `root_directory` points at a directory nobody created. Creating
+     * it with a `chown -R` of the whole home would re-read every file of every
+     * site the account owns, so only the new path (and its parents, when they are
+     * missing too) is handed over.
+     *
+     * @return string document root handed to nginx
+     */
+    public function ensureDocumentRoot(string $siteUser, string $domain, string $rootDirectory): string
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $documentRoot = $this->homeDirectory($siteUser)
+            . '/htdocs/' . DomainValidator::assertDomain($domain)
+            . '/' . DomainValidator::assertRootDirectory($rootDirectory);
+
+        $shallowestMissing = $documentRoot;
+        $candidate = $documentRoot;
+
+        while (!is_dir($candidate)) {
+            $shallowestMissing = $candidate;
+            $parent = dirname($candidate);
+
+            if ($parent === $candidate) {
+                break;
+            }
+
+            $candidate = $parent;
+        }
+
+        if (is_dir($documentRoot)) {
+            return $documentRoot;
+        }
+
+        if (!@mkdir($documentRoot, 0750, true) && !is_dir($documentRoot)) {
+            throw new RuntimeException(sprintf('Unable to create the document root "%s".', $documentRoot));
+        }
+
+        chmod($documentRoot, 0750);
+        $this->run(
+            [$this->chown, '-R', $siteUser . ':' . $siteUser, $shallowestMissing],
+            sprintf('chown "%s"', $shallowestMissing),
+        );
+
+        return $documentRoot;
+    }
+
+    /**
+     * The one place that decides what an acceptable SSH public key looks like,
+     * shared by `installSshKey()` and the panel form.
+     */
+    public static function isValidPublicKey(string $line): bool
+    {
+        return preg_match('/^(' . self::HOST_KEY_TYPES . ')\s+[A-Za-z0-9+\/=]+(?:\s+.*)?$/', trim($line)) === 1;
+    }
+
     public function installSshKey(string $siteUser, string $key): void
     {
         $siteUser = DomainValidator::assertSiteUser($siteUser);
 
         foreach ($this->readKeys($key) as $line) {
-            if (preg_match('/^(' . self::HOST_KEY_TYPES . ')\s+[A-Za-z0-9+\/=]+(?:\s+.*)?$/', $line) !== 1) {
+            if (!self::isValidPublicKey($line)) {
                 throw new RuntimeException('Refusing to install an SSH key that is not a valid OpenSSH public key.');
             }
 

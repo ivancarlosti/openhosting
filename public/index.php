@@ -24,7 +24,11 @@ use OpenHosting\Database\Connection;
 use OpenHosting\Panel\FrontController;
 use OpenHosting\Panel\PanelResponse;
 use OpenHosting\Panel\PanelStatus;
+use OpenHosting\Panel\SiteController;
+use OpenHosting\Panel\View;
+use OpenHosting\Site\SiteRepository;
 use OpenHosting\Support\Env;
+use OpenHosting\System\SudoOhctl;
 use Twig\Environment;
 use Twig\Loader\FilesystemLoader;
 
@@ -81,12 +85,32 @@ $session = new Session(new PhpSessionStorage($store));
 try {
     $session->start();
 
+    $status = PanelStatus::fromEnv($env, $pdo, Application::VERSION);
+    $auth = $pdo === null ? null : new AuthService(new UserRepository($pdo));
+    $events = $pdo === null ? null : new EventLog($pdo);
+    $catalog = $pdo === null ? null : new SiteRepository($pdo);
+
+    // The panel never touches nginx or passwd itself: /sites runs "sudo -n ohctl",
+    // the same commands and the same validations an SSH session gets.
+    $sites = $catalog === null
+        ? null
+        : new SiteController(
+            new View($twig, $status, $session),
+            $catalog,
+            new SudoOhctl(),
+            $auth,
+            $session,
+            $events,
+        );
+
     $response = (new FrontController(
         $twig,
-        PanelStatus::fromEnv($env, $pdo, Application::VERSION),
-        $pdo === null ? null : new AuthService(new UserRepository($pdo)),
+        $status,
+        $auth,
         $session,
-        $pdo === null ? null : new EventLog($pdo),
+        $events,
+        $sites,
+        $catalog,
     ))->handle(
         isset($_SERVER['REQUEST_METHOD']) && is_string($_SERVER['REQUEST_METHOD']) ? $_SERVER['REQUEST_METHOD'] : 'GET',
         isset($_SERVER['REQUEST_URI']) && is_string($_SERVER['REQUEST_URI']) ? $_SERVER['REQUEST_URI'] : '/',

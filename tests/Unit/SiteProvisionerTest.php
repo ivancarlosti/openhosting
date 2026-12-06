@@ -23,6 +23,9 @@ final class SiteProvisionerTest extends TestCase
     private SiteProvisioner $provisioner;
     private bool $nginxAcceptsTheConfiguration = true;
 
+    /** @var array<string, int> accounts `getent passwd` knows about, by uid */
+    private array $accounts = [];
+
     protected function setUp(): void
     {
         $this->root = sys_get_temp_dir() . '/openhosting-site-' . bin2hex(random_bytes(6));
@@ -42,7 +45,8 @@ final class SiteProvisionerTest extends TestCase
             return match ($command[0]) {
                 PHP_BINARY => $this->handleNginx($command),
                 $this->phpFpmBinary => new CommandResult(0, 'configuration test is successful'),
-                '/usr/bin/getent' => new CommandResult(2, '', ''),
+                '/usr/bin/getent' => $this->handleGetent($command),
+                '/usr/bin/id' => new CommandResult(0, ($command[2] ?? '') . "\n"),
                 default => new CommandResult(0),
             };
         });
@@ -131,6 +135,189 @@ final class SiteProvisionerTest extends TestCase
         });
     }
 
+    public function testChangesThePhpVersionAndDropsThePoolOfThePreviousOne(): void
+    {
+        $this->phpFpmStub('8.5');
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+        $messages = [];
+
+        $status = $this->provisioner->change([
+            'domain' => 'example.com',
+            'siteUser' => 'example-com',
+            'phpVersion' => '8.5',
+            'phpFpmPort' => 9101,
+            'rootDirectory' => 'web',
+            'http3' => false,
+            'previousPhpVersion' => '8.6',
+        ], function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertSame('8.5', $status->phpVersion);
+        self::assertSame($this->root . '/home/example-com/htdocs/example.com/web', $status->documentRoot);
+        self::assertDirectoryExists($status->documentRoot);
+        self::assertFileExists($this->root . '/php/8.5/fpm/pool.d/example.com.conf');
+        self::assertFileDoesNotExist($this->root . '/php/8.6/fpm/pool.d/example.com.conf');
+        self::assertTrue($this->runner->ran('systemctl reload php8.5-fpm'));
+
+        $vhost = (string) file_get_contents($status->vhostPath);
+        self::assertStringContainsString('root ' . $status->documentRoot . ';', $vhost);
+        // QUIC is listened on unconditionally, but HTTP/3 has to be switched off
+        // and no Alt-Svc may be advertised once the flag is gone.
+        self::assertStringContainsString('http3 off;', $vhost);
+        self::assertStringNotContainsString('add_header Alt-Svc', $vhost);
+        self::assertStringContainsString('Removed the PHP 8.6 pool of example.com.', implode("\n", $messages));
+    }
+
+    public function testRestoresThePreviousPoolAndVhostWhenASettingChangeIsRefused(): void
+    {
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+
+        $vhostPath = $this->root . '/sites-available/example.com.conf';
+        $poolPath = $this->root . '/php/8.6/fpm/pool.d/example.com.conf';
+        $vhostBefore = (string) file_get_contents($vhostPath);
+        $poolBefore = (string) file_get_contents($poolPath);
+
+        $this->nginxAcceptsTheConfiguration = false;
+        $messages = [];
+
+        try {
+            $this->provisioner->change([
+                'domain' => 'example.com',
+                'siteUser' => 'example-com',
+                'phpVersion' => '8.6',
+                'phpFpmPort' => 9101,
+                'rootDirectory' => 'web',
+                'http3' => true,
+                'previousPhpVersion' => '8.6',
+            ], function (string $message) use (&$messages): void {
+                $messages[] = $message;
+            });
+
+            self::fail('A rejected vhost must not be reported as an applied change.');
+        } catch (RuntimeException $exception) {
+            self::assertStringContainsString('nginx rejected the vhost for example.com', $exception->getMessage());
+        }
+
+        self::assertSame($vhostBefore, (string) file_get_contents($vhostPath));
+        self::assertSame($poolBefore, (string) file_get_contents($poolPath));
+        self::assertSame($vhostPath, readlink($this->root . '/sites-enabled/example.com.conf'));
+        self::assertStringContainsString('Rolled the PHP-FPM pool and the vhost back.', implode("\n", $messages));
+    }
+
+    public function testSuspendsAndResumesASiteThroughItsEnabledLink(): void
+    {
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+
+        $vhostPath = $this->root . '/sites-available/example.com.conf';
+        $enabledPath = $this->root . '/sites-enabled/example.com.conf';
+        $messages = [];
+
+        $this->provisioner->suspend('example.com', function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        // Suspended, not deleted: the vhost file stays so resume() has something
+        // to enable again.
+        self::assertFileExists($vhostPath);
+        self::assertFalse(is_link($enabledPath));
+        self::assertTrue($this->runner->ran(PHP_BINARY . ' -s reload'));
+        self::assertStringContainsString('Suspended example.com', implode("\n", $messages));
+
+        $resumed = [];
+        $this->provisioner->resume('example.com', function (string $message) use (&$resumed): void {
+            $resumed[] = $message;
+        });
+
+        self::assertTrue(is_link($enabledPath));
+        self::assertSame($vhostPath, readlink($enabledPath));
+        self::assertStringContainsString('Resumed example.com', implode("\n", $resumed));
+    }
+
+    public function testSuspendingASiteThatIsNotEnabledChangesNothing(): void
+    {
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+
+        $this->provisioner->suspend('example.com', static function (string $message): void {
+        });
+        $messages = [];
+
+        $this->provisioner->suspend('example.com', function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertStringContainsString('already suspended', implode("\n", $messages));
+    }
+
+    public function testARejectedNginxTestPutsTheSuspensionBack(): void
+    {
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+
+        $this->nginxAcceptsTheConfiguration = false;
+
+        try {
+            $this->provisioner->suspend('example.com', static function (string $message): void {
+            });
+
+            self::fail('A suspension nginx refuses must not be reported as done.');
+        } catch (RuntimeException $exception) {
+            self::assertStringContainsString('could not be suspended', $exception->getMessage());
+        }
+
+        self::assertTrue(is_link($this->root . '/sites-enabled/example.com.conf'));
+    }
+
+    public function testResumingASiteWithoutAVhostIsRefused(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('There is no vhost for example.com');
+
+        $this->provisioner->resume('example.com', static function (string $message): void {
+        });
+    }
+
+    public function testRemovesTheVhostAndThePoolButKeepsTheSiteUserByDefault(): void
+    {
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+        $messages = [];
+
+        $this->provisioner->remove('example.com', '8.6', 'example-com', false, function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertFileDoesNotExist($this->root . '/sites-available/example.com.conf');
+        self::assertFalse(is_link($this->root . '/sites-enabled/example.com.conf'));
+        self::assertFileDoesNotExist($this->root . '/php/8.6/fpm/pool.d/example.com.conf');
+        self::assertStringContainsString('Removed the vhost', implode("\n", $messages));
+        // Files and account are kept unless the operator asks for the account.
+        self::assertSame(0, $this->userdelCount());
+    }
+
+    public function testDeletesTheSiteUserWhenThatIsRequested(): void
+    {
+        $this->provisioner->apply($this->site(), static function (string $message): void {
+        });
+        // The account exists now, so the delete path validates it exactly like create().
+        $this->accounts['example-com'] = 1001;
+        $messages = [];
+
+        $this->provisioner->remove('example.com', '8.6', 'example-com', true, function (string $message) use (&$messages): void {
+            $messages[] = $message;
+        });
+
+        self::assertTrue($this->runner->ran('/usr/sbin/userdel --remove example-com'));
+        self::assertStringContainsString(
+            'Deleted the site user "example-com" and its home directory.',
+            implode("\n", $messages),
+        );
+    }
+
     /**
      * @return array{
      *     domain: string,
@@ -171,6 +358,49 @@ final class SiteProvisionerTest extends TestCase
             $action === '-V' => new CommandResult(0, '', "nginx version: nginx/1.31.1\nconfigure arguments: --with-http_v3_module"),
             default => new CommandResult(0),
         };
+    }
+
+    /**
+     * `getent passwd <user>`: exit 2 when the account is unknown, exactly like
+     * glibc, so LinuxUser creates or reuses accounts off the same signal as prod.
+     *
+     * @param array<int, string> $command
+     */
+    private function handleGetent(array $command): CommandResult
+    {
+        $user = $command[2] ?? '';
+        $uid = $this->accounts[$user] ?? null;
+
+        if ($uid === null) {
+            return new CommandResult(2, '', '');
+        }
+
+        return new CommandResult(0, sprintf('%s:x:%d:%d::%s/home/%s:/bin/bash', $user, $uid, $uid, $this->root, $user));
+    }
+
+    private function userdelCount(): int
+    {
+        $count = 0;
+
+        foreach ($this->runner->commands as $command) {
+            if (($command[0] ?? '') === '/usr/sbin/userdel') {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * php-fpm only trusts a pool when the version's binary is installed; a stub
+     * is enough because every command goes through RecordingCommandRunner.
+     */
+    private function phpFpmStub(string $version): void
+    {
+        $path = $this->root . '/php-fpm' . $version;
+
+        file_put_contents($path, "#!/bin/sh\nexit 0\n");
+        chmod($path, 0755);
     }
 
     private function buildProvisioner(?PhpFpm $fpm = null): SiteProvisioner

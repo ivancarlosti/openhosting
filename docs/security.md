@@ -15,6 +15,43 @@ openhosting ALL=(root) NOPASSWD: OPENHOSTING_CTL
 
 The file is validated with `visudo -cf` during installation.
 
+### The panel-to-root surface
+
+The panel's only privileged capability is the `/sites` screens, and they map
+onto five commands — nothing else. `src/System/SudoOhctl` is the single place
+that runs `sudo`:
+
+```
+/usr/bin/sudo -n -- /usr/local/bin/ohctl site:suspend --domain=example.com
+```
+
+- **argv only.** Symfony Process is called with an argument array, so no value
+  ever reaches a shell: a domain containing `;` or `$()` is a validation error,
+  not a second command.
+- **Allowlisted command shape.** The command slot must match
+  `^[a-z0-9]+(?::[a-z0-9-]+)+$` (`area:verb`), so a controller cannot pass an
+  option, a path or an absolute binary where the command belongs.
+- **`-n`.** Without it a missing or broken sudoers entry leaves the request
+  waiting for a password on a stdin nobody can type into, until FastCGI kills
+  it. With it, sudo answers `sudo: a password is required` immediately and the
+  panel says to check `/etc/sudoers.d/openhosting`.
+- **240 s timeout**, below the panel pool's `fastcgi_read_timeout`. Exit `124`
+  is rendered as "it may be half done: check `nginx -t`, the php-fpm pools and
+  the site user" — a timed-out provisioning is never reported as success.
+- **Stdin only** for the site-user password: the panel passes
+  `--site-user-password-stdin` and writes `password + "\n"` to the process's
+  stdin, so the value never appears in `/proc/<pid>/cmdline` and is never stored
+  in the panel database or in a session.
+- **Role gate and CSRF.** Every `/sites` route requires a signed-in `admin` or
+  `site-manager` (a `user` gets `403`), and every mutation requires the session's
+  CSRF token (`400` otherwise). Reads and writes are separated by method: the
+  action URLs only exist for `POST`.
+- **Destructive actions.** Deleting a site needs the domain typed into a
+  confirmation field; the panel then calls `site:delete --force`, and
+  `--delete-site-user` only when the checkbox was set. Both the panel and the CLI
+  refuse that option while the account still owns another site, because the home
+  directory is the account's, not the site's.
+
 ## Argument handling
 
 `ohctl` never builds shell command strings. Every external command is executed
@@ -242,6 +279,11 @@ Every privileged action writes an `events` row: actor, type, severity, message,
 JSON context and client IP. Destructive operations (site deletion, database
 deletion, user deletion) additionally require a typed domain or user name in the
 UI and `--force` plus explicit `--dropDatabases` in the CLI.
+
+The panel records `site.add`, `site.update`, `site.suspend`, `site.resume` and
+`site.delete` (`site.add.failed` as a `warning`) with `user_id` and the client
+IP; the CLI writes its own row for the same operation, so the audit trail
+survives a panel that cannot reach the database.
 
 ## Reporting a vulnerability
 

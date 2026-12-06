@@ -10,7 +10,11 @@ use OpenHosting\Console\Command\PanelDomainSetCommand;
 use OpenHosting\Console\Command\PanelDomainShowCommand;
 use OpenHosting\Console\Command\PanelDomainSyncCertificateCommand;
 use OpenHosting\Console\Command\SiteAddPhpCommand;
+use OpenHosting\Console\Command\SiteDeleteCommand;
 use OpenHosting\Console\Command\SiteRenderCommand;
+use OpenHosting\Console\Command\SiteResumeCommand;
+use OpenHosting\Console\Command\SiteSuspendCommand;
+use OpenHosting\Console\Command\SiteUpdatePhpCommand;
 use OpenHosting\Console\Command\UserCreateCommand;
 use Symfony\Component\Console\Application as ConsoleApplication;
 
@@ -33,7 +37,11 @@ final class Application extends ConsoleApplication
             new PanelDomainShowCommand(),
             new PanelDomainSyncCertificateCommand(),
             new SiteAddPhpCommand(),
+            new SiteDeleteCommand(),
             new SiteRenderCommand(),
+            new SiteResumeCommand(),
+            new SiteSuspendCommand(),
+            new SiteUpdatePhpCommand(),
             new UserCreateCommand(),
         ]);
     }

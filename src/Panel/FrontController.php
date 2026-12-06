@@ -11,37 +11,50 @@ use OpenHosting\Auth\Csrf;
 use OpenHosting\Auth\EventLog;
 use OpenHosting\Auth\PasswordPolicy;
 use OpenHosting\Auth\Session;
+use OpenHosting\Site\SiteCatalog;
 use PDOException;
+use Throwable;
 use Twig\Environment;
 
 /**
  * The panel router.
  *
- * A deliberately small surface - five routes - because the panel this release
- * ships is the sign-in shell: the installer can verify it, the operator can
- * create the first administrator, and site management stays in `ohctl` until
- * the site wizard lands.
+ * A deliberately small surface - the sign-in shell plus the site pages it
+ * delegates to `SiteController` - because the panel talks to the system only
+ * through `ohctl`: the installer can verify the shell, the operator can create
+ * the first administrator, and site management is the CLI's own code path.
  *
  * Rules that matter:
  *  * `/setup` exists only while the `users` table is empty (404 afterwards),
  *  * every mutation requires the CSRF token from the current session,
  *  * a sign-in failure says the same thing for "no such user" and "wrong
  *    password", and says nothing about a disabled account,
- *  * an unsupported method gets 405 + `Allow`, not a 404.
+ *  * an unsupported method gets 405 + `Allow`, not a 404,
+ *  * `/sites*` belongs to `SiteController`, which is asked before the routes
+ *    below so its own 405s and its own `/sites` rules always win.
  */
 final class FrontController
 {
-    public const ROUTES = ['/', '/health', '/login', '/logout', '/setup'];
+    public const ROUTES = ['/', '/health', '/login', '/logout', '/setup', '/sites'];
 
     private const READ_METHODS = ['GET', 'HEAD'];
 
+    private readonly View $view;
+
+    /**
+     * @param SiteController|null $sites   site pages, when the panel can reach its database
+     * @param SiteCatalog|null    $catalog site rows, for the dashboard counters
+     */
     public function __construct(
-        private readonly Environment $twig,
+        Environment $twig,
         private readonly PanelStatus $status,
         private readonly ?AuthService $auth,
         private readonly Session $session,
         private readonly ?EventLog $events = null,
+        private readonly ?SiteController $sites = null,
+        private readonly ?SiteCatalog $catalog = null,
     ) {
+        $this->view = new View($twig, $status, $session);
     }
 
     /**
@@ -52,18 +65,26 @@ final class FrontController
         $path = self::path($uri);
         $method = strtoupper($method);
 
+        // Before the method whitelist below: /sites has its own rules, including
+        // 405 with an Allow header, and it decides those itself.
+        $siteResponse = $this->sites?->handle($method, $path, $post, $ipAddress);
+
+        if ($siteResponse !== null) {
+            return $siteResponse;
+        }
+
         if (!in_array($method, [...self::READ_METHODS, 'POST'], true)) {
-            return $this->methodNotAllowed([...self::READ_METHODS, 'POST']);
+            return $this->view->methodNotAllowed([...self::READ_METHODS, 'POST']);
         }
 
         $isPost = $method === 'POST';
 
         if ($path === '/health') {
-            return $isPost ? $this->methodNotAllowed(self::READ_METHODS) : $this->health();
+            return $isPost ? $this->view->methodNotAllowed(self::READ_METHODS) : $this->health();
         }
 
         if ($path === '/logout') {
-            return $isPost ? $this->logout($post) : $this->methodNotAllowed(['POST']);
+            return $isPost ? $this->logout($post) : $this->view->methodNotAllowed(['POST']);
         }
 
         if ($path === '/login') {
@@ -78,13 +99,13 @@ final class FrontController
             return $this->dashboard();
         }
 
-        return $this->notFound($path);
+        return $this->view->notFound($path);
     }
 
     private function dashboard(): PanelResponse
     {
         if ($this->auth === null) {
-            return $this->databaseUnavailable();
+            return $this->view->databaseUnavailable();
         }
 
         $userId = $this->session->userId();
@@ -103,8 +124,9 @@ final class FrontController
             return PanelResponse::redirect('/login');
         }
 
-        return $this->render('dashboard.html.twig', [
+        return $this->view->render('dashboard.html.twig', [
             'title' => 'Dashboard',
+            'counts' => $this->counts(),
             'user' => [
                 'username' => $user->username,
                 'email' => $user->email,
@@ -114,10 +136,37 @@ final class FrontController
         ]);
     }
 
+    /**
+     * Site counters for the dashboard. A database that stops answering mid-request
+     * must not blank the dashboard, so the list is read best effort.
+     *
+     * @return array{total: int, active: int, suspended: int}
+     */
+    private function counts(): array
+    {
+        $counts = ['total' => 0, 'active' => 0, 'suspended' => 0];
+
+        try {
+            foreach ($this->catalog?->all() ?? [] as $site) {
+                ++$counts['total'];
+
+                if ($site->isActive()) {
+                    ++$counts['active'];
+                } elseif ($site->isSuspended()) {
+                    ++$counts['suspended'];
+                }
+            }
+        } catch (Throwable) {
+            return ['total' => 0, 'active' => 0, 'suspended' => 0];
+        }
+
+        return $counts;
+    }
+
     private function loginForm(): PanelResponse
     {
         if ($this->auth === null) {
-            return $this->databaseUnavailable();
+            return $this->view->databaseUnavailable();
         }
 
         if ($this->session->isAuthenticated()) {
@@ -128,7 +177,7 @@ final class FrontController
             return PanelResponse::redirect('/setup');
         }
 
-        return $this->render('login.html.twig', [
+        return $this->view->render('login.html.twig', [
             'title' => 'Sign in',
             'login_value' => '',
             'error' => null,
@@ -142,14 +191,14 @@ final class FrontController
     private function login(array $post, ?string $ipAddress): PanelResponse
     {
         if ($this->auth === null) {
-            return $this->databaseUnavailable();
+            return $this->view->databaseUnavailable();
         }
 
         $login = trim(self::string($post['login'] ?? null) ?? '');
         $password = self::string($post['password'] ?? null) ?? '';
 
         if (!$this->csrfAccepts($post)) {
-            return $this->render('login.html.twig', [
+            return $this->view->render('login.html.twig', [
                 'title' => 'Sign in',
                 'login_value' => $login,
                 'error' => Csrf::failureMessage(),
@@ -173,7 +222,7 @@ final class FrontController
         $locked = $result->isLocked();
         $this->events?->loginFailed($login, $ipAddress, $locked);
 
-        return $this->render('login.html.twig', [
+        return $this->view->render('login.html.twig', [
             'title' => 'Sign in',
             'login_value' => $login,
             'error' => $locked
@@ -189,14 +238,14 @@ final class FrontController
     private function setupForm(): PanelResponse
     {
         if ($this->auth === null) {
-            return $this->databaseUnavailable();
+            return $this->view->databaseUnavailable();
         }
 
         if ($this->auth->hasAccounts()) {
-            return $this->notFound('/setup');
+            return $this->view->notFound('/setup');
         }
 
-        return $this->render('setup.html.twig', [
+        return $this->view->render('setup.html.twig', [
             'title' => 'Create the first account',
             'username' => '',
             'email' => '',
@@ -210,11 +259,11 @@ final class FrontController
     private function setup(array $post, ?string $ipAddress): PanelResponse
     {
         if ($this->auth === null) {
-            return $this->databaseUnavailable();
+            return $this->view->databaseUnavailable();
         }
 
         if ($this->auth->hasAccounts()) {
-            return $this->notFound('/setup');
+            return $this->view->notFound('/setup');
         }
 
         $usernameInput = trim(self::string($post['username'] ?? null) ?? '');
@@ -223,7 +272,7 @@ final class FrontController
         $confirmed = self::string($post['password_confirmation'] ?? null) ?? '';
 
         if (!$this->csrfAccepts($post)) {
-            return $this->render('setup.html.twig', [
+            return $this->view->render('setup.html.twig', [
                 'title' => 'Create the first account',
                 'username' => $usernameInput,
                 'email' => $emailInput,
@@ -256,7 +305,7 @@ final class FrontController
         }
 
         if ($errors !== [] || $username === null || $email === null) {
-            return $this->render('setup.html.twig', [
+            return $this->view->render('setup.html.twig', [
                 'title' => 'Create the first account',
                 'username' => $usernameInput,
                 'email' => $emailInput,
@@ -267,7 +316,7 @@ final class FrontController
         try {
             $user = $this->auth->createFirstAccount($username, $email, $password);
         } catch (InvalidArgumentException | PDOException $exception) {
-            return $this->render('setup.html.twig', [
+            return $this->view->render('setup.html.twig', [
                 'title' => 'Create the first account',
                 'username' => $usernameInput,
                 'email' => $emailInput,
@@ -288,13 +337,14 @@ final class FrontController
 
         return PanelResponse::redirect('/', 303);
     }
+
     /**
      * @param array<string, mixed> $post
      */
     private function logout(array $post): PanelResponse
     {
         if (!$this->csrfAccepts($post)) {
-            return $this->render('error.html.twig', [
+            return $this->view->render('error.html.twig', [
                 'title' => 'Sign out failed',
                 'message' => Csrf::failureMessage(),
             ], 400);
@@ -325,71 +375,12 @@ final class FrontController
         ]);
     }
 
-    private function notFound(string $path): PanelResponse
-    {
-        return $this->render('error.html.twig', [
-            'title' => 'Not found',
-            'message' => sprintf('No panel page is registered at "%s".', $path),
-        ], 404);
-    }
-
-    private function databaseUnavailable(): PanelResponse
-    {
-        return $this->render('error.html.twig', [
-            'title' => 'Panel database unavailable',
-            'message' => 'The panel cannot reach its MariaDB database, so sign-in is disabled. '
-                . 'Check /opt/openhosting/shared/.env and run "sudo ohctl db:check".',
-        ], 503);
-    }
-
-    /**
-     * @param list<string> $allowed
-     */
-    private function methodNotAllowed(array $allowed): PanelResponse
-    {
-        return $this->render('error.html.twig', [
-            'title' => 'Method not allowed',
-            'message' => sprintf('This page only answers: %s.', implode(', ', $allowed)),
-        ], 405, ['Allow' => implode(', ', $allowed)]);
-    }
-
     /**
      * @param array<string, mixed> $post
      */
     private function csrfAccepts(array $post): bool
     {
         return Csrf::isValid($this->session, self::string($post[Csrf::FIELD] ?? null));
-    }
-
-    /**
-     * @param array<string, mixed> $context
-     * @param array<string, string> $headers
-     */
-    private function render(string $template, array $context, int $status = 200, array $headers = []): PanelResponse
-    {
-        $response = PanelResponse::html($this->twig->render($template, $this->context($context)), $status);
-
-        return $headers === []
-            ? $response
-            : new PanelResponse($response->status, $response->body, $response->headers + $headers);
-    }
-
-    /**
-     * Everything a view may reference. `strict_variables` is on, so an
-     * incomplete context is a loud failure instead of a blank card.
-     *
-     * @param array<string, mixed> $context
-     *
-     * @return array<string, mixed>
-     */
-    private function context(array $context): array
-    {
-        return $context + [
-            'status' => $this->status->toContext(),
-            'user' => null,
-            'csrf' => $this->session->csrfToken(),
-            'flash' => $this->session->consumeFlash(),
-        ];
     }
 
     private static function path(string $uri): string

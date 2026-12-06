@@ -1,0 +1,48 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <div class="pagehead">
+        <h1>Sites</h1>
+        <p class="lede">
+            Every site below is one Linux user, one PHP-FPM pool and one nginx vhost.
+            The panel changes them through <code>ohctl</code>, exactly like the command line does.
+        </p>
+        <p><a class="button" href="/sites/new">Add a site</a></p>
+    </div>
+
+    {% if sites is empty %}
+        <section class="card">
+            <h2>No sites yet</h2>
+            <p class="lede">
+                Nothing is served from this host. <a href="/sites/new">Add the first site</a>:
+                the panel creates the site user, the PHP-FPM pool and the vhost in one step.
+            </p>
+        </section>
+    {% else %}
+        <table class="table">
+            <thead>
+            <tr>
+                <th scope="col">Site</th>
+                <th scope="col">Site user</th>
+                <th scope="col">PHP</th>
+                <th scope="col">HTTP/3</th>
+                <th scope="col">Status</th>
+            </tr>
+            </thead>
+            <tbody>
+            {% for site in sites %}
+                <tr>
+                    <td>
+                        <a href="/sites/{{ site.domain }}">{{ site.domain }}</a>
+                        <span class="sub">{{ site.document_root }}</span>
+                    </td>
+                    <td><code>{{ site.site_user }}</code></td>
+                    <td>{{ site.php_version }}</td>
+                    <td>{{ site.http3 ? 'on' : 'off' }}</td>
+                    <td><span class="state state-{{ site.status }}">{{ site.status }}</span></td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    {% endif %}
+{% endblock %}

@@ -3,11 +3,23 @@
 {% block content %}
     <h1>Signed in as {{ user.username }}</h1>
     <p class="lede">
-        This release installs and hardens the platform. Sites are still managed with
-        <code>ohctl</code>; the site wizard, TLS and backup screens come next.
+        Add PHP sites here and change them without touching nginx by hand: every action is the
+        same <code>ohctl</code> command the root shell would run. TLS and backup screens come next.
     </p>
 
     <section class="cards">
+        <article class="card">
+            <h2>Sites</h2>
+            <dl>
+                <dt>Total</dt>
+                <dd>{{ counts.total }}</dd>
+                <dt>Serving</dt>
+                <dd>{{ counts.active }}</dd>
+                <dt>Suspended</dt>
+                <dd>{{ counts.suspended }}</dd>
+            </dl>
+            <p class="hint"><a href="/sites">Manage sites</a> &middot; <a href="/sites/new">Add a site</a></p>
+        </article>
         <article class="card">
             <h2>Panel</h2>
             <dl>
@@ -39,6 +51,7 @@
                     <code>sudo ohctl panel:domain:set --domain=cp.example.com --email=you@example.com</code></li>
                 <li>Add a site:<br>
                     <code>sudo ohctl site:add:php --domain=example.com</code></li>
+                <li>Sites added from this panel are the same rows and files: <a href="/sites">open the list</a>.</li>
                 <li>If a page misbehaves, read <code>/var/log/openhosting/panel-error.log</code>.</li>
             </ol>
         </article>

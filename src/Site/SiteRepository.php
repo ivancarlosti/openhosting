@@ -19,9 +19,21 @@ use Throwable;
  * administrator from provisioning a site, so `open()` returns null and the
  * command warns instead. The port is the exception - it lives in the database
  * *and* in the pool file, so an un-migrated schema is reported loudly.
+ *
+ * Reads go through `SiteCatalog`, the interface the panel depends on; only the
+ * CLI writes rows, because a row has to describe what was actually provisioned.
  */
-final class SiteRepository
+final class SiteRepository implements SiteCatalog
 {
+    public const STATUSES = [
+        SiteSummary::STATUS_ACTIVE,
+        SiteSummary::STATUS_SUSPENDED,
+        SiteSummary::STATUS_MAINTENANCE,
+    ];
+
+    private const COLUMNS = 'domain, site_user, site_type, php_version, root_directory,'
+        . ' php_fpm_port, http3_enabled, status, created_at';
+
     public function __construct(private readonly PDO $pdo)
     {
     }
@@ -54,23 +66,58 @@ final class SiteRepository
     }
 
     /**
-     * @return array{id: int, site_user: string, php_fpm_port: int|null}|null
+     * @return list<SiteSummary>
      */
-    public function find(string $domain): ?array
+    public function all(): array
     {
-        $statement = $this->pdo->prepare('SELECT id, site_user, php_fpm_port FROM sites WHERE domain = :domain');
+        $statement = $this->pdo->query('SELECT ' . self::COLUMNS . ' FROM sites ORDER BY domain');
+        $rows = $statement === false ? [] : $statement->fetchAll();
+        $sites = [];
+
+        foreach ($rows as $row) {
+            if (is_array($row)) {
+                $sites[] = self::summary($row);
+            }
+        }
+
+        return $sites;
+    }
+
+    public function find(string $domain): ?SiteSummary
+    {
+        $statement = $this->pdo->prepare('SELECT ' . self::COLUMNS . ' FROM sites WHERE domain = :domain');
         $statement->execute(['domain' => DomainValidator::assertDomain($domain)]);
         $row = $statement->fetch();
 
-        if (!is_array($row)) {
-            return null;
+        return is_array($row) ? self::summary($row) : null;
+    }
+
+    public function countForSiteUser(string $siteUser): int
+    {
+        $statement = $this->pdo->prepare('SELECT COUNT(*) FROM sites WHERE site_user = :site_user');
+        $statement->execute(['site_user' => DomainValidator::assertSiteUser($siteUser)]);
+        $count = $statement->fetchColumn();
+
+        return is_numeric($count) ? (int) $count : 0;
+    }
+
+    public function setStatus(string $domain, string $status): void
+    {
+        if (!in_array($status, self::STATUSES, true)) {
+            throw new RuntimeException(sprintf('Unknown site status "%s".', $status));
         }
 
-        return [
-            'id' => (int) $row['id'],
-            'site_user' => (string) $row['site_user'],
-            'php_fpm_port' => $row['php_fpm_port'] === null ? null : (int) $row['php_fpm_port'],
-        ];
+        $statement = $this->pdo->prepare('UPDATE sites SET status = :status WHERE domain = :domain');
+        $statement->execute([
+            'status' => $status,
+            'domain' => DomainValidator::assertDomain($domain),
+        ]);
+    }
+
+    public function delete(string $domain): void
+    {
+        $statement = $this->pdo->prepare('DELETE FROM sites WHERE domain = :domain');
+        $statement->execute(['domain' => DomainValidator::assertDomain($domain)]);
     }
 
     public function save(
@@ -91,9 +138,9 @@ final class SiteRepository
         ];
 
         try {
-            $existing = $this->find($domain);
+            $id = $this->idOf($domain);
 
-            if ($existing === null) {
+            if ($id === null) {
                 $statement = $this->pdo->prepare(
                     'INSERT INTO sites (domain, site_user, site_type, php_version, root_directory, php_fpm_port, http3_enabled, status)'
                     . ' VALUES (:domain, :site_user, \'php\', :php_version, :root_directory, :php_fpm_port, :http3, \'active\')',
@@ -117,7 +164,7 @@ final class SiteRepository
                 'root_directory' => $values['root_directory'],
                 'php_fpm_port' => $values['php_fpm_port'],
                 'http3' => $values['http3'],
-                'id' => $existing['id'],
+                'id' => $id,
             ]);
         } catch (PDOException $exception) {
             // 1062: duplicate port. 1054: php_fpm_port does not exist yet.
@@ -153,5 +200,41 @@ final class SiteRepository
             'message' => $message,
             'context' => json_encode($context, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
         ]);
+    }
+
+    private function idOf(string $domain): ?int
+    {
+        $statement = $this->pdo->prepare('SELECT id FROM sites WHERE domain = :domain');
+        $statement->execute(['domain' => DomainValidator::assertDomain($domain)]);
+        $id = $statement->fetchColumn();
+
+        return is_numeric($id) ? (int) $id : null;
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private static function summary(array $row): SiteSummary
+    {
+        $port = $row['php_fpm_port'] ?? null;
+        $createdAt = $row['created_at'] ?? null;
+
+        return new SiteSummary(
+            domain: self::text($row['domain'] ?? null),
+            siteUser: self::text($row['site_user'] ?? null),
+            siteType: self::text($row['site_type'] ?? null, 'php'),
+            phpVersion: self::text($row['php_version'] ?? null, DomainValidator::DEFAULT_PHP),
+            rootDirectory: self::text($row['root_directory'] ?? null, DomainValidator::DEFAULT_ROOT_DIRECTORY),
+            phpFpmPort: is_numeric($port) ? (int) $port : null,
+            // MariaDB returns `TINYINT(1)` as a string, where "0" is truthy.
+            http3: (int) ($row['http3_enabled'] ?? 1) === 1,
+            status: self::text($row['status'] ?? null, SiteSummary::STATUS_ACTIVE),
+            createdAt: is_string($createdAt) && $createdAt !== '' ? $createdAt : null,
+        );
+    }
+
+    private static function text(mixed $value, string $default = ''): string
+    {
+        return is_string($value) && $value !== '' ? $value : $default;
     }
 }

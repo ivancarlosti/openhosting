@@ -80,6 +80,77 @@ On any failure the pool is removed, the previous vhost and symlink are restored
 and nginx is reloaded with the configuration it had before. A freshly created
 account is left in place, so re-running continues instead of deleting a home.
 
+### `site:update:php`
+
+Changes the PHP version, the document root or the HTTP/3 setting of a site that
+already exists — the same code path `site:add:php` uses, without recreating the
+account or the files. The panel calls this for `/sites/<domain>/update`.
+
+```bash
+sudo ohctl site:update:php --domain=example.com --php=8.5
+sudo ohctl site:update:php --domain=example.com --root-directory=web --no-http3
+```
+
+Options: `--domain=` (required), `--php=`, `--root-directory=`,
+`--http3`/`--no-http3`, `--env-file=PATH`.
+
+Omitted options keep the stored value; the row is read first, so the command
+never guesses a PHP version, a port or a document root. The new pool and vhost
+are rendered into temporary files, `php-fpm -t` and `nginx -t` gate the reload,
+the pool of the **previous** PHP version is removed and the `sites` row is
+written only after the reload succeeded. When nginx or php-fpm rejects the new
+files, the previous pool *contents* and the vhost are restored and the command
+fails. `--no-http3` drops `listen 443 quic`, `http2 on`-sibling `http3 on` and
+`Alt-Svc` from the vhost, so a host without the QUIC module can keep serving
+HTTP/2.
+
+Nothing is changed when the requested settings already match; the command says so
+and exits `0`.
+
+### `site:suspend`
+
+Stops serving a site without deleting it: the vhost stays in
+`/etc/nginx/sites-available`, the symlink in the enabled directory is removed,
+`nginx -t` gates the reload and `sites.status` becomes `suspended`.
+
+```bash
+sudo ohctl site:suspend --domain=example.com
+```
+
+The pool, the files, the account and the certificate are untouched, so
+`site:resume` is a link away. The row is written **after** the reload, so a
+rejected nginx test never leaves the panel claiming a suspension that did not
+happen. `--env-file=PATH` as usual.
+
+### `site:resume`
+
+```bash
+sudo ohctl site:resume --domain=example.com
+```
+
+Re-links the vhost, gates the reload with `nginx -t` and sets `sites.status`
+back to `active`. Idempotent: resuming an active site re-links and reloads
+without an error.
+
+### `site:delete`
+
+Deletes a site: enabled link, vhost, FPM pool and the `sites` row.
+
+```bash
+sudo ohctl site:delete --domain=example.com                  # keeps the account and /home/example-com
+sudo ohctl site:delete --domain=example.com --force          # non-interactive (the panel does this)
+sudo ohctl site:delete --domain=example.com --delete-site-user   # userdel --remove, files included
+```
+
+Options: `--domain=` (required), `--delete-site-user`, `--force`/`-f`,
+`--env-file=PATH`.
+
+Without `--force` the command asks for confirmation and prints what it is about
+to remove. `--delete-site-user` is refused while the account still owns another
+site (`countForSiteUser() > 1`), because the home directory belongs to the
+account and not to one site. The `sites` row is deleted last, so a failed delete
+leaves something the operator can retry from the panel.
+
 ### `site:render`
 
 Renders a vhost from `resources/vhosts` without touching nginx — useful for
@@ -191,9 +262,6 @@ sudo ohctl site:add:static       --domain= --siteUser=
 sudo ohctl site:add:nodejs       --domain= --siteUser= --appPort=
 sudo ohctl site:add:python       --domain= --siteUser= --appPort=
 sudo ohctl site:add:reverse-proxy --domain= --siteUser= --reverseProxyUrl=
-sudo ohctl site:delete           --domain= [--force] [--dropDatabases]
-sudo ohctl site:set:http3        --domain= [--disable]
-sudo ohctl site:set:php          --domain= --phpVersion=
 ```
 
 Databases, certificates and backups:

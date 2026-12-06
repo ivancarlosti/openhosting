@@ -15,6 +15,8 @@ application never runs as root; every privileged action goes through `ohctl`.
 | `ohctl` | Root CLI, the only privileged entry point (sudo allowlisted) |
 | panel | Server-rendered Twig UI in `public/index.php` + `src/Panel`, runs as the unprivileged `openhosting` user |
 | `src/Auth` | Sign-in, lockout, DB sessions and CSRF for the panel |
+| `src/System` | `sudo -n ohctl` bridge (`PrivilegedRunner` / `SudoOhctl`), the only privileged path the panel has |
+| `src/Panel/SiteController.php` | `/sites` read model and the five site mutations, mapped onto `ohctl` |
 | fail2ban + UFW | Host hardening |
 
 ## Directory layout
@@ -125,6 +127,13 @@ created by hand has no row, so the database alone cannot prove a port is free.
 | `/logout` | `POST` | CSRF-checked; destroys the session and redirects to `/login` |
 | `/setup` | `GET`, `POST` | Creates the first administrator; `404` as soon as one account exists |
 | `/health` | `GET` | Public JSON: version, PHP, hostname, database reachability |
+| `/sites` | `GET` | Site list read from `sites`; `admin` and `site-manager` only, `403` for `user` |
+| `/sites/new` | `GET` | Type chooser; PHP is the only type this release can provision |
+| `/sites/new/php` | `GET`, `POST` | Create form / `site:add:php`; `201` renders the site page once with the generated password, `422` validation, `502` CLI failure |
+| `/sites/{domain}` | `GET` | Detail page: settings, edit form, suspend/resume and delete |
+| `/sites/{domain}/update` | `POST` | `site:update:php` (PHP version, document root, HTTP/3) |
+| `/sites/{domain}/suspend`, `/resume` | `POST` | `site:suspend` / `site:resume` |
+| `/sites/{domain}/delete` | `POST` | `site:delete --force`, plus `--delete-site-user` only when asked for |
 | anything else | any | `404`, or `405` + `Allow` for an unsupported method on a known route |
 
 `public/index.php` is glue only: it requires `vendor/autoload.php`, builds the
@@ -134,6 +143,49 @@ controller and converts any `Throwable` into a `500` page plus one
 `panel-error.log` line. A panel that cannot reach MariaDB still answers: `/health`
 reports `"database":"unavailable"`, UI pages answer `503` with an explanation,
 and PHP falls back to file sessions so the error page stays usable.
+
+The `/sites` pages follow the same rule: with no `AuthService` they answer `503`
+instead of sending the operator to a login form the panel cannot validate.
+
+## Panel to root: the privileged bridge
+
+The panel never edits nginx or php-fpm itself. `SiteController` reads `sites`
+through `SiteCatalog` (implemented by `SiteRepository`, so the panel lists
+exactly what the CLI wrote) and performs every mutation by running one of five
+`ohctl` commands through `OpenHosting\System\PrivilegedRunner`. Its only
+production implementation is `SudoOhctl`:
+
+```
+/usr/bin/sudo -n -- /usr/local/bin/ohctl <command> <arguments…>
+```
+
+- **argv only**, never a shell string, so a domain or an SSH key cannot be
+  re-split into a second command;
+- the command slot must match `^[a-z0-9]+(?::[a-z0-9-]+)+$`, so a controller
+  cannot pass an option or a path where a command name belongs;
+- `-n` (non-interactive): a broken sudoers entry answers
+  `sudo: a password is required` at once instead of waiting for a password
+  nobody can type, and the panel renders that as "check
+  `/etc/sudoers.d/openhosting`" rather than as a generic failure;
+- a **240 s** timeout, below the panel pool's `fastcgi_read_timeout`. Symfony
+  Process reports `124` for a command it had to kill, which the panel reports as
+  "it may be half done: check `nginx -t`, the pools and the site user" — a
+  timeout is never shown as success;
+- stdin only for the site-user password (`--site-user-password-stdin`), because
+  an option would be readable in `/proc/<pid>/cmdline`.
+
+| Panel route | `ohctl` command | Extra guard in the panel |
+| --- | --- | --- |
+| `POST /sites/new/php` | `site:add:php` | password rendered once and never stored; duplicate domain refused before the CLI runs |
+| `POST /sites/{domain}/update` | `site:update:php` | an update that changes nothing does not run the CLI at all |
+| `POST /sites/{domain}/suspend` | `site:suspend` | — |
+| `POST /sites/{domain}/resume` | `site:resume` | — |
+| `POST /sites/{domain}/delete` | `site:delete --force` | the domain has to be typed, and `--delete-site-user` is refused while the account still owns another site |
+
+Every mutation is CSRF-checked, restricted to `admin`/`site-manager`, written to
+`events` with the acting user and IP, and answered with `303` + a flash message —
+except a successful create, which renders the site page with `201` so the
+generated password appears exactly once and never enters the session.
 
 ## HTTP/3 ownership
 

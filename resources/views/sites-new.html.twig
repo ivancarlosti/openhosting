@@ -1,0 +1,43 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <h1>New site</h1>
+    <p class="lede">Choose the kind of site to add. Only PHP sites are part of this release.</p>
+
+    <section class="cards">
+        <article class="card">
+            <h2>PHP site</h2>
+            <p class="lede">
+                nginx vhost with HTTP/3, its own PHP-FPM pool and a locked-by-default
+                Linux user for SFTP/SSH uploads.
+            </p>
+            <p><a class="button" href="/sites/new/php">Create a PHP site</a></p>
+        </article>
+
+        <article class="card card-muted">
+            <h2>Node.js site</h2>
+            <p class="lede">
+                Not in this release yet. Until it lands, run the process under
+                systemd and point a reverse proxy vhost at it.
+            </p>
+        </article>
+
+        <article class="card card-muted">
+            <h2>Python site</h2>
+            <p class="lede">
+                Not in this release yet. A WSGI/ASGI process behind a reverse proxy
+                vhost is the manual route.
+            </p>
+        </article>
+
+        <article class="card card-muted">
+            <h2>Reverse proxy</h2>
+            <p class="lede">
+                Not in this release yet. The vhost templates are already in
+                <code>resources/vhosts</code>.
+            </p>
+        </article>
+    </section>
+
+    <p class="hint"><a href="/sites">Back to the site list</a></p>
+{% endblock %}

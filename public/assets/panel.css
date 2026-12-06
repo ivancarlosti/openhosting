@@ -279,6 +279,184 @@ ul.flash {
     color: var(--slate-500);
 }
 
+.nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 1.25rem;
+    margin: 0 0 1.5rem;
+    padding: 0 0 0.75rem;
+    border-bottom: 1px solid var(--slate-200);
+    font-size: 0.92rem;
+    font-weight: 600;
+}
+
+.nav a {
+    color: var(--slate-700);
+    text-decoration: none;
+}
+
+.nav a:hover {
+    color: var(--blue-700);
+    text-decoration: underline;
+}
+
+.pagehead {
+    margin-bottom: 1.75rem;
+}
+
+.breadcrumb {
+    margin: 0 0 0.35rem;
+    font-size: 0.86rem;
+    color: var(--slate-500);
+}
+
+a.button {
+    display: inline-block;
+    padding: 0.55rem 1rem;
+    border-radius: 8px;
+    background: var(--blue-700);
+    color: var(--white);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+a.button:hover {
+    background: var(--blue-900);
+}
+
+.table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--white);
+    border: 1px solid var(--slate-200);
+    border-radius: var(--radius);
+    overflow: hidden;
+    font-size: 0.92rem;
+}
+
+.table th,
+.table td {
+    padding: 0.7rem 0.9rem;
+    text-align: left;
+    border-bottom: 1px solid var(--slate-200);
+    vertical-align: top;
+}
+
+.table th {
+    background: var(--slate-100);
+    color: var(--slate-700);
+    font-size: 0.8rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.table tr:last-child td {
+    border-bottom: 0;
+}
+
+.sub {
+    display: block;
+    font-size: 0.8rem;
+    color: var(--slate-500);
+    word-break: break-all;
+}
+
+.formcard {
+    max-width: 34rem;
+    padding: 1.5rem 1.75rem;
+    background: var(--white);
+    border: 1px solid var(--slate-200);
+    border-radius: var(--radius);
+}
+
+select,
+textarea {
+    padding: 0.6rem 0.75rem;
+    border: 1px solid var(--slate-200);
+    border-radius: 8px;
+    font: inherit;
+    color: inherit;
+    background: var(--white);
+}
+
+textarea {
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 0.86rem;
+}
+
+select:focus,
+textarea:focus {
+    outline: 2px solid var(--blue-600);
+    outline-offset: 1px;
+    border-color: var(--blue-600);
+}
+
+.check {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin-top: 1.1rem;
+    font-weight: 600;
+}
+
+.check input {
+    width: 1rem;
+    height: 1rem;
+}
+
+button.danger {
+    background: var(--red-600);
+}
+
+button.danger:hover {
+    background: #7f1d1d;
+}
+
+.card-muted {
+    border-top-color: var(--slate-500);
+    opacity: 0.85;
+}
+
+.card-danger {
+    border-top-color: var(--red-600);
+}
+
+.card-accent {
+    margin-bottom: 1.5rem;
+    border-top-color: var(--green-600);
+}
+
+.secret {
+    display: block;
+    padding: 0.75rem 0.9rem;
+    border-radius: 8px;
+    background: var(--slate-100);
+    font-size: 1rem;
+    word-break: break-all;
+}
+
+.state-active {
+    background: var(--green-100);
+    color: var(--green-600);
+}
+
+.state-suspended {
+    background: var(--red-100);
+    color: var(--red-600);
+}
+
+.state-maintenance {
+    background: var(--blue-100);
+    color: var(--blue-900);
+}
+
+.flash-warning {
+    border-left-color: #b45309;
+    background: #fef3c7;
+    color: #92400e;
+}
+
 a {
     color: var(--blue-700);
 }

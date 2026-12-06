@@ -21,6 +21,14 @@
 </header>
 
 <main class="shell">
+    {% if user is not null %}
+        <nav class="nav">
+            <a href="/">Dashboard</a>
+            <a href="/sites">Sites</a>
+            <a href="/sites/new">Add a site</a>
+        </nav>
+    {% endif %}
+
     {% if flash is not null %}
         <p class="flash flash-{{ flash.type }}">{{ flash.message }}</p>
     {% endif %}

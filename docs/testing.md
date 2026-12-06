@@ -16,7 +16,7 @@ Ports: MariaDB `13306`, Valkey `16379`.
 
 | Suite | Command | What it covers |
 | --- | --- | --- |
-| PHP unit | `composer test` | Domain validation, vhost rendering, site provisioning (user, pool, vhost), `.env` parsing, engine gate, migration runner, panel routing, authentication, sessions |
+| PHP unit | `composer test` | Domain validation, vhost rendering, site provisioning (user, pool, vhost), `.env` parsing, engine gate, migration runner, panel routing, panel site management, authentication, sessions |
 | Static analysis | `composer analyse` | PHPStan level 8 on `src/` |
 | Code style | `composer cs` | PHP-CS-Fixer, PSR-12 plus strict types |
 | Installer | `docker run --rm -v "$PWD:/mnt" -w /mnt bats/bats:latest tests/installer` | Installer library functions, HTTP/3 detection, vhost invariants |
@@ -33,6 +33,7 @@ method, a URI and a `$_POST`-shaped array, and returns a `PanelResponse`.
 | Test | Covers |
 | --- | --- |
 | `FrontControllerTest` | `/` redirects to `/setup` (no account) or `/login`; the sign-in form renders with a CSRF token; a correct password stores the session and `303`s to `/`; a wrong one answers `401` with the generic message; a missing token answers `400`; five failures answer `429`; `/setup` creates the first admin, rejects weak or mismatched passwords (`422`) and `404`s afterwards; `/logout` needs the token and destroys the session; `/health` is public JSON; unknown paths `404`; `DELETE /` and `GET /logout` answer `405` + `Allow`; a `null` `AuthService` (database down) answers `503` while `/health` stays `200` |
+| `SiteControllerTest` | `/sites` list (ordering, empty state), the type chooser, the PHP create form (suggested password, PHP versions), `201` create with the password rendered once, the exact `ohctl` argv and the password on stdin, `--no-http3`, validation failures (`422`) for domain, site user, password, SSH key and duplicate domain, CSRF `400`, CLI failure `502`, timeout `124` and "sudo refused" messages, detail page, `404` for unknown or impossible domains, update + `303` flash, an unchanged update running nothing, suspend/resume, delete with and without `--delete-site-user`, the shared-account guard, and `GET` rejected (`405`) on every action route |
 | `AuthServiceTest` | failure counter, `401`-equivalent result, five failures → 15-minute lock, correct password refused while locked, recovery after the lock, an expired lock starting a fresh window, unknown/disabled accounts, legacy bcrypt hash rehashed on sign-in, first-admin creation |
 | `SessionTest` | 2-hour idle and 12-hour absolute timeouts, the 30-minute id rotation, id regeneration at sign-in, flash messages, `expiresAt()` |
 | `SessionStoreTest` (SQLite) | insert then update without a duplicate key, `user_id`/`ip`/`user_agent` binding, `validateId`, `updateTimestamp`, garbage collection |
@@ -136,7 +137,9 @@ in one statement (`HY093`), so the login lookup uses two placeholders.
 ## Site provisioning tests
 
 `tests/Unit/SiteProvisionerTest.php`, `LinuxUserTest.php`, `PhpFpmTest.php` and
-`PortAllocatorTest.php` drive `ohctl site:add:php` end to end against a recording
+`PortAllocatorTest.php` drive the whole `ohctl` site lifecycle
+(`site:add:php`, `site:update:php`, `site:suspend`, `site:resume`, `site:delete`)
+end to end against a recording
 `CommandRunner` and temporary directories (`useradd`, `getent`, `chpasswd`,
 `php-fpm`, `systemctl` and nginx are never executed):
 
@@ -156,6 +159,21 @@ in one statement (`HY093`), so the login lookup uses two placeholders.
 - a rejected vhost removes the pool, restores the previous vhost and symlink,
   reloads the old configuration and leaves a freshly created account in place
 - a missing `php<version>-fpm` fails before anything is touched
+- `site:update:php` rewrites the pool for the new version, removes the pool of
+  the previous one, reloads only the new version and follows `--root-directory`;
+  `--no-http3` leaves `http3 off;` and no `Alt-Svc` in the vhost
+- a change nginx refuses restores the previous pool *contents*, the vhost and
+  the enabled link, and reports the original failure
+- `site:suspend` removes only the enabled symlink (vhost, pool, account and
+  certificate stay), says "already suspended" the second time and puts the link
+  back when `nginx -t` refuses; `site:resume` re-links and refuses when there is
+  no vhost to enable
+- `site:delete` removes the link, the vhost and the pool, keeps the account by
+  default and runs `userdel --remove` only with `--delete-site-user`
+- `LinuxUser::remove()` does nothing for an unknown account, refuses an account
+  it would not adopt (uid below 1000) and only adds `--remove` when the home is
+  meant to go; `isValidPublicKey()` accepts ed25519/rsa/ecdsa/sk keys and rejects
+  text that merely looks like one
 - ports skip both `sites.php_fpm_port` values and `ss -ltn` listeners, survive an
   unavailable `ss`, and fail with a clear message when the range is exhausted
 

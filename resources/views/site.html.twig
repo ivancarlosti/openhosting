@@ -1,0 +1,131 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <p class="breadcrumb"><a href="/sites">Sites</a> / {{ site.domain }}</p>
+    <h1>{{ site.domain }}</h1>
+    <p class="lede">
+        <a href="{{ site.url }}" rel="noreferrer noopener">{{ site.url }}</a>
+        <span class="state state-{{ site.status }}">{{ site.status }}</span>
+    </p>
+
+    {% if credentials is defined and credentials is not null %}
+        <section class="card card-accent">
+            <h2>Site user password</h2>
+            <p class="lede">
+                The account <code>{{ credentials.site_user }}</code> was created with this password.
+                It is shown this one time and is not stored in the panel database: copy it now, or
+                add an SSH key and forget it.
+            </p>
+            <p><code class="secret">{{ credentials.password ?? '(not set - the account is locked)' }}</code></p>
+        </section>
+    {% endif %}
+
+    {% if errors is not empty %}
+        <ul class="flash flash-error">
+            {% for problem in errors %}
+                <li>{{ problem }}</li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <section class="cards">
+        <article class="card">
+            <h2>Site</h2>
+            <dl>
+                <dt>Site user</dt>
+                <dd><code>{{ site.site_user }}</code></dd>
+                <dt>Document root</dt>
+                <dd><code>{{ site.document_root }}</code></dd>
+                <dt>PHP</dt>
+                <dd>{{ site.php_version }}</dd>
+                <dt>PHP-FPM pool</dt>
+                <dd>{{ site.php_fpm_port is null ? 'not stored' : '127.0.0.1:' ~ site.php_fpm_port }}</dd>
+                <dt>HTTP/3</dt>
+                <dd>{{ site.http3 ? 'enabled' : 'disabled' }}</dd>
+                <dt>Status</dt>
+                <dd><span class="state state-{{ site.status }}">{{ site.status }}</span></dd>
+                <dt>Added</dt>
+                <dd>{{ site.created_at ?? 'unknown' }}</dd>
+            </dl>
+
+            {% if shared_by > 1 %}
+                <p class="hint">
+                    This site user also owns {{ shared_by - 1 }} other site(s); deleting it here
+                    would take their files with it.
+                </p>
+            {% endif %}
+        </article>
+
+        <article class="card">
+            <h2>Settings</h2>
+            <form method="post" action="/sites/{{ site.domain }}/update">
+                <input type="hidden" name="_token" value="{{ csrf }}">
+
+                <label for="php">PHP version</label>
+                <select id="php" name="php">
+                    {% for version in php_versions %}
+                        <option value="{{ version }}"{% if version == site.php_version %} selected{% endif %}>PHP {{ version }}</option>
+                    {% endfor %}
+                </select>
+
+                <label for="root_directory">Document root</label>
+                <input id="root_directory" name="root_directory" type="text" value="{{ site.root_directory }}">
+
+                <label class="check" for="http3">
+                    <input id="http3" name="http3" type="checkbox" value="1"{% if site.http3 %} checked{% endif %}>
+                    Serve HTTP/3
+                </label>
+
+                <button type="submit">Save changes</button>
+            </form>
+            <p class="hint">A change rewrites the pool and the vhost, reloads PHP-FPM and nginx, and rolls back on failure.</p>
+        </article>
+
+        <article class="card">
+            <h2>{{ site.status == 'suspended' ? 'Resume' : 'Suspend' }}</h2>
+            {% if site.status == 'suspended' %}
+                <p class="lede">
+                    The vhost is unlinked from nginx, so nothing is served. The files and the pool stay.
+                </p>
+                <form method="post" action="/sites/{{ site.domain }}/resume">
+                    <input type="hidden" name="_token" value="{{ csrf }}">
+                    <button type="submit">Serve this site again</button>
+                </form>
+            {% else %}
+                <p class="lede">
+                    Suspending unlinks the vhost from the directory nginx reads; nginx is reloaded
+                    without it and the site stops answering. Nothing is deleted.
+                </p>
+                <form method="post" action="/sites/{{ site.domain }}/suspend">
+                    <input type="hidden" name="_token" value="{{ csrf }}">
+                    <button class="danger" type="submit">Suspend this site</button>
+                </form>
+            {% endif %}
+        </article>
+
+        <article class="card card-danger">
+            <h2>Delete</h2>
+            <p class="lede">
+                Removes the vhost, the PHP-FPM pool and the nginx link. This cannot be undone.
+            </p>
+            <form method="post" action="/sites/{{ site.domain }}/delete">
+                <input type="hidden" name="_token" value="{{ csrf }}">
+
+                <label for="confirm_domain">Type <code>{{ site.domain }}</code> to confirm</label>
+                <input id="confirm_domain" name="confirm_domain" type="text" autocomplete="off" required>
+
+                <label class="check" for="delete_site_user">
+                    <input id="delete_site_user" name="delete_site_user" type="checkbox" value="1"{% if shared_by > 1 %} disabled{% endif %}>
+                    Also delete the site user and its files
+                </label>
+                {% if shared_by > 1 %}
+                    <p class="hint">Not available while the account owns other sites.</p>
+                {% endif %}
+
+                <button class="danger" type="submit">Delete this site</button>
+            </form>
+        </article>
+    </section>
+
+    <p class="hint"><a href="/sites">Back to the site list</a></p>
+{% endblock %}
