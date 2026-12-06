@@ -37,6 +37,7 @@ final class LinuxUser
         private readonly string $chown = '/usr/bin/chown',
         private readonly string $getent = '/usr/bin/getent',
         private readonly string $id = '/usr/bin/id',
+        private readonly string $setfacl = '/usr/bin/setfacl',
     ) {
     }
 
@@ -314,12 +315,231 @@ final class LinuxUser
     }
 
     /**
+     * Let nginx read a static site without widening the 0700 home.
+     *
+     * A PHP/Node/Python vhost only needs a loopback socket or port, but nginx
+     * opens static files itself. POSIX ACLs are used for exactly the three
+     * parent directories (execute) and the document root (read + execute), so
+     * other local users still cannot enter `/home/<site-user>` while the worker
+     * account can serve the site.
+     *
+     * @param callable(string): void $log
+     */
+    public function grantWebServerRead(string $siteUser, string $documentRoot, string $webUser, callable $log): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+
+        if (!function_exists('posix_getpwnam') || posix_getpwnam($webUser) === false) {
+            $log(sprintf('No "%s" account exists, so no nginx ACL was added to the static document root.', $webUser));
+
+            return;
+        }
+
+        $home = $this->homeDirectory($siteUser);
+        $parents = [$home, $home . '/htdocs', dirname($documentRoot)];
+
+        foreach ($parents as $path) {
+            if (is_dir($path)) {
+                $this->run(
+                    [$this->setfacl, '-m', 'u:' . $webUser . ':x', $path],
+                    sprintf('give "%s" execute access to "%s"', $webUser, $path),
+                );
+            }
+        }
+
+        $this->run(
+            [$this->setfacl, '-R', '-m', 'u:' . $webUser . ':rX', $documentRoot],
+            sprintf('give "%s" read access to "%s"', $webUser, $documentRoot),
+        );
+        $log(sprintf('nginx account "%s" can read %s (ACL; the home stays 0700).', $webUser, $documentRoot));
+    }
+
+    /**
      * The one place that decides what an acceptable SSH public key looks like,
      * shared by `installSshKey()` and the panel form.
      */
     public static function isValidPublicKey(string $line): bool
     {
         return preg_match('/^(' . self::HOST_KEY_TYPES . ')\s+[A-Za-z0-9+\/=]+(?:\s+.*)?$/', trim($line)) === 1;
+    }
+
+    /**
+     * @return list<string> the lines currently in authorized_keys
+     */
+    public function authorizedKeys(string $siteUser): array
+    {
+        $path = $this->authorizedKeysPath($siteUser);
+
+        if (!is_file($path)) {
+            return [];
+        }
+
+        $contents = (string) file_get_contents($path);
+
+        return array_values(array_filter(
+            array_map('trim', preg_split('/\R/', $contents) ?: []),
+            static fn (string $line): bool => $line !== '' && !str_starts_with($line, '#'),
+        ));
+    }
+
+    /**
+     * Remove one key from authorized_keys, by its exact line or by its SHA256
+     * fingerprint. Returns the number of lines removed.
+     */
+    public function removeSshKey(string $siteUser, string $keyOrFingerprint): int
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $needle = trim($keyOrFingerprint);
+
+        if ($needle === '') {
+            throw new RuntimeException('A key or fingerprint is required.');
+        }
+
+        $path = $this->authorizedKeysPath($siteUser);
+
+        if (!is_file($path)) {
+            return 0;
+        }
+
+        $kept = [];
+        $removed = 0;
+
+        foreach ($this->authorizedKeys($siteUser) as $line) {
+            $matches = $line === $needle
+                || (!str_starts_with($needle, 'SHA256:') && str_contains($line, $needle))
+                || (str_starts_with($needle, 'SHA256:') && self::fingerprint($line) === $needle);
+
+            if ($matches) {
+                ++$removed;
+                continue;
+            }
+
+            $kept[] = $line;
+        }
+
+        if ($removed === 0) {
+            return 0;
+        }
+
+        $contents = $kept === [] ? '' : implode("\n", $kept) . "\n";
+        $temporary = $path . '.tmp';
+
+        if (@file_put_contents($temporary, $contents) === false) {
+            throw new RuntimeException(sprintf('Unable to write "%s".', $temporary));
+        }
+
+        chmod($temporary, 0600);
+
+        if (!@rename($temporary, $path)) {
+            @unlink($temporary);
+
+            throw new RuntimeException(sprintf('Unable to move "%s" into place.', $temporary));
+        }
+
+        $this->run([$this->chown, $siteUser . ':' . $siteUser, $path], sprintf('hand "%s" to the site user "%s"', $path, $siteUser));
+
+        return $removed;
+    }
+
+    /**
+     * OpenSSH SHA256 fingerprint of a public key line.
+     */
+    public static function fingerprint(string $line): string
+    {
+        $fields = preg_split('/\s+/', trim($line)) ?: [];
+
+        if (count($fields) < 2) {
+            return '';
+        }
+
+        $blob = base64_decode($fields[1], true);
+
+        if ($blob === false) {
+            return '';
+        }
+
+        return 'SHA256:' . rtrim(base64_encode(hash('sha256', $blob, true)), '=');
+    }
+
+    public function authorizedKeysPath(string $siteUser): string
+    {
+        return $this->homeDirectory($siteUser) . '/.ssh/authorized_keys';
+    }
+
+    /**
+     * Small JSON files the restricted `ohsite` CLI can read without access to
+     * the panel database. They contain no secrets.
+     *
+     * @param array<string, string|int|bool|null> $metadata
+     */
+    public function writeSiteMetadata(string $siteUser, string $domain, array $metadata): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $domain = DomainValidator::assertDomain($domain);
+        $directory = $this->homeDirectory($siteUser) . '/.openhosting/sites';
+        $this->ensureDirectory($directory, 0700);
+        $path = $directory . '/' . $domain . '.json';
+        $temporary = $path . '.tmp';
+
+        if (@file_put_contents($temporary, json_encode($metadata, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)) === false) {
+            throw new RuntimeException(sprintf('Unable to write "%s".', $temporary));
+        }
+
+        chmod($temporary, 0600);
+
+        if (!@rename($temporary, $path)) {
+            @unlink($temporary);
+
+            throw new RuntimeException(sprintf('Unable to move "%s" into place.', $temporary));
+        }
+
+        $this->run(
+            [$this->chown, '-R', $siteUser . ':' . $siteUser, $this->homeDirectory($siteUser) . '/.openhosting'],
+            sprintf('hand the site metadata to "%s"', $siteUser),
+        );
+    }
+
+    public function removeSiteMetadata(string $siteUser, string $domain): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $domain = DomainValidator::assertDomain($domain);
+        @unlink($this->homeDirectory($siteUser) . '/.openhosting/sites/' . $domain . '.json');
+    }
+
+    public function writeDatabaseCredentials(string $siteUser, string $database, string $username, string $password): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $database = DomainValidator::assertDatabaseName($database);
+        $username = DomainValidator::assertDatabaseName($username);
+        $directory = $this->homeDirectory($siteUser) . '/.openhosting/databases';
+        $this->ensureDirectory($directory, 0700);
+        $path = $directory . '/' . $database . '.cnf';
+        $temporary = $path . '.tmp';
+        $contents = sprintf("[client]\nuser=%s\npassword=%s\nhost=127.0.0.1\ndatabase=%s\n", $username, $password, $database);
+
+        if (@file_put_contents($temporary, $contents) === false) {
+            throw new RuntimeException(sprintf('Unable to write "%s".', $temporary));
+        }
+
+        chmod($temporary, 0600);
+
+        if (!@rename($temporary, $path)) {
+            @unlink($temporary);
+
+            throw new RuntimeException(sprintf('Unable to move "%s" into place.', $temporary));
+        }
+
+        $this->run(
+            [$this->chown, '-R', $siteUser . ':' . $siteUser, $this->homeDirectory($siteUser) . '/.openhosting'],
+            sprintf('hand the database credentials to "%s"', $siteUser),
+        );
+    }
+
+    public function removeDatabaseCredentials(string $siteUser, string $database): void
+    {
+        $siteUser = DomainValidator::assertSiteUser($siteUser);
+        $database = DomainValidator::assertDatabaseName($database);
+        @unlink($this->homeDirectory($siteUser) . '/.openhosting/databases/' . $database . '.cnf');
     }
 
     public function installSshKey(string $siteUser, string $key): void

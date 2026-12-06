@@ -1,0 +1,31 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <p class="breadcrumb"><a href="/sites">Sites</a> / <a href="/sites/{{ site.domain }}">{{ site.domain }}</a> / Vhost</p>
+    <h1>Raw vhost</h1>
+    <p class="lede">
+        This is the exact file nginx reads for <code>{{ site.domain }}</code>. The panel writes it
+        through <code>site:vhost:save</code>: nginx is tested first, the previous file is restored
+        when it rejects the edit, and a successful save is recorded in <code>events</code>.
+    </p>
+
+    {% if errors is not empty %}
+        <ul class="flash flash-error">
+            {% for problem in errors %}
+                <li>{{ problem }}</li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <form class="formcard" method="post" action="/sites/{{ site.domain }}/vhost">
+        <input type="hidden" name="_token" value="{{ csrf }}">
+        <label for="vhost">nginx configuration</label>
+        <textarea id="vhost" name="vhost" rows="30" spellcheck="false" class="code">{{ contents }}</textarea>
+        <button class="danger" type="submit">Save and reload nginx</button>
+    </form>
+
+    <p class="hint">
+        A hand-written vhost can bypass the settings form. Prefer the normal settings for
+        document roots, ports, HTTP/3 and reverse-proxy URLs.
+    </p>
+{% endblock %}

@@ -69,6 +69,8 @@ final class InMemoryUserStore implements UserStore
             failedLoginAttempts: $attempts,
             lockedUntil: $lockedUntil,
             lastLoginAt: $user->lastLoginAt,
+            totpEnabled: $user->totpEnabled,
+            totpSecret: $user->totpSecret,
         ));
     }
 
@@ -84,6 +86,8 @@ final class InMemoryUserStore implements UserStore
             failedLoginAttempts: 0,
             lockedUntil: null,
             lastLoginAt: $at,
+            totpEnabled: $user->totpEnabled,
+            totpSecret: $user->totpSecret,
         ));
     }
 
@@ -99,6 +103,25 @@ final class InMemoryUserStore implements UserStore
             failedLoginAttempts: $user->failedLoginAttempts,
             lockedUntil: $user->lockedUntil,
             lastLoginAt: $user->lastLoginAt,
+            totpEnabled: $user->totpEnabled,
+            totpSecret: $user->totpSecret,
+        ));
+    }
+
+    public function setTotp(int $userId, ?string $secret, bool $enabled): void
+    {
+        $this->replace($userId, static fn (User $user): User => new User(
+            id: $user->id,
+            username: $user->username,
+            email: $user->email,
+            passwordHash: $user->passwordHash,
+            role: $user->role,
+            status: $user->status,
+            failedLoginAttempts: $user->failedLoginAttempts,
+            lockedUntil: $user->lockedUntil,
+            lastLoginAt: $user->lastLoginAt,
+            totpEnabled: $enabled,
+            totpSecret: $enabled ? $secret : null,
         ));
     }
 
@@ -114,6 +137,8 @@ final class InMemoryUserStore implements UserStore
             failedLoginAttempts: $user->failedLoginAttempts,
             lockedUntil: $user->lockedUntil,
             lastLoginAt: $user->lastLoginAt,
+            totpEnabled: $user->totpEnabled,
+            totpSecret: $user->totpSecret,
         ));
     }
 

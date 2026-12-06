@@ -17,9 +17,11 @@ The file is validated with `visudo -cf` during installation.
 
 ### The panel-to-root surface
 
-The panel's only privileged capability is the `/sites` screens, and they map
-onto five commands — nothing else. `src/System/SudoOhctl` is the single place
-that runs `sudo`:
+The panel's privileged capability is the `/sites` screens and their database,
+TLS and cron cards. They map onto `site:add:*`, `site:update:php`,
+`site:suspend`, `site:resume`, `site:delete`, `db:add`, `db:delete`,
+`site:ssl:install`, `cron:add` and `cron:delete` — nothing else.
+`src/System/SudoOhctl` is the single place that runs `sudo`:
 
 ```
 /usr/bin/sudo -n -- /usr/local/bin/ohctl site:suspend --domain=example.com
@@ -38,10 +40,13 @@ that runs `sudo`:
 - **240 s timeout**, below the panel pool's `fastcgi_read_timeout`. Exit `124`
   is rendered as "it may be half done: check `nginx -t`, the php-fpm pools and
   the site user" — a timed-out provisioning is never reported as success.
-- **Stdin only** for the site-user password: the panel passes
-  `--site-user-password-stdin` and writes `password + "\n"` to the process's
-  stdin, so the value never appears in `/proc/<pid>/cmdline` and is never stored
-  in the panel database or in a session.
+- **Stdin only** for the site-user and database passwords: the panel passes
+  `--site-user-password-stdin`/`--password-stdin` and writes
+  `password + "\n"` to the process's stdin, so the value never appears in
+  `/proc/<pid>/cmdline`. Site-user passwords are never stored; database
+  passwords are stored encrypted with AES-256-GCM under `APP_KEY`.
+- **Per-site cron jobs** always run as the site's Linux account, never root, and
+  the generated `/etc/cron.d` file name contains no dot.
 - **Role gate and CSRF.** Every `/sites` route requires a signed-in `admin` or
   `site-manager` (a `user` gets `403`), and every mutation requires the session's
   CSRF token (`400` otherwise). Reads and writes are separated by method: the
@@ -132,9 +137,10 @@ only to `~/.ssh/authorized_keys` (0600, owned by the site user).
 - Per-IP throttling is the fail2ban dashboard jail (`POST` + `401/403/429`), not
   Valkey: see `plans/2026-12-05-fail2ban-jails-and-panel-endpoint.md`. A
   Valkey-backed limiter is deferred until a Redis client is a real dependency.
-- TOTP 2FA is **not** implemented yet. The schema already carries
-  `users.totp_secret` / `totp_enabled`, and `docs/authentication.md` records what
-  is missing.
+- TOTP 2FA is implemented: the secret is encrypted with `APP_KEY` (AES-256-GCM),
+  verification is RFC 6238 SHA-1 with a ±1-step window, a first-factor success
+  only stores a five-minute pending id, and TOTP failures share the password
+  lockout. Recovery is `ohctl user:2fa:disable` as root.
 
 ## Secrets
 
@@ -143,6 +149,8 @@ only to `~/.ssh/authorized_keys` (0600, owned by the site user).
 | MariaDB root | `/etc/openhosting/secrets/db-root.cnf` | 0600 root |
 | Panel database user | `/etc/openhosting/secrets/db-panel.cnf` | 0600 root |
 | Panel `.env` | `/opt/openhosting/shared/.env` | 0640 root:openhosting |
+| Panel SQLite metadata | `/opt/openhosting/shared/panel.sqlite` | 0600 openhosting (WAL sidecars in the same directory) |
+| Site metadata / DB `.cnf` | `/home/<site-user>/.openhosting/` | 0700 dir, 0600 files, owned by the site user |
 | Panel TLS key | `/etc/openhosting/ssl/panel.key` | 0600 root |
 | Site TLS keys | `/etc/openhosting/ssl/sites/<domain>.key` | 0600 root |
 | ACME webroot | `/var/lib/openhosting/acme` | 0755 root (write: none for the panel) |
@@ -277,8 +285,8 @@ persist changes by editing its own configuration.
 
 Every privileged action writes an `events` row: actor, type, severity, message,
 JSON context and client IP. Destructive operations (site deletion, database
-deletion, user deletion) additionally require a typed domain or user name in the
-UI and `--force` plus explicit `--dropDatabases` in the CLI.
+deletion, cron deletion, user deletion) require a typed confirmation or an
+explicit `--force` in the CLI.
 
 The panel records `site.add`, `site.update`, `site.suspend`, `site.resume` and
 `site.delete` (`site.add.failed` as a `warning`) with `user_id` and the client

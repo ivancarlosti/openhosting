@@ -28,4 +28,6 @@ interface UserStore
     public function recordSuccess(int $userId, DateTimeImmutable $at): void;
 
     public function updatePasswordHash(int $userId, string $passwordHash): void;
+
+    public function setTotp(int $userId, ?string $secret, bool $enabled): void;
 }

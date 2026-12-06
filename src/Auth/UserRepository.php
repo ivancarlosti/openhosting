@@ -17,7 +17,7 @@ use RuntimeException;
 final class UserRepository implements UserStore
 {
     private const COLUMNS = 'id, username, email, password_hash, role, status,'
-        . ' failed_login_attempts, locked_until, last_login_at';
+        . ' failed_login_attempts, locked_until, last_login_at, totp_secret, totp_enabled';
 
     public function __construct(private readonly PDO $pdo)
     {
@@ -57,6 +57,49 @@ final class UserRepository implements UserStore
         $statement->execute(['username' => $login, 'email' => $login]);
 
         return self::first($statement->fetch());
+    }
+
+    /**
+     * @return list<User>
+     */
+    public function all(): array
+    {
+        $statement = $this->pdo->query('SELECT ' . self::COLUMNS . ' FROM users ORDER BY username');
+        $users = [];
+
+        foreach ($statement === false ? [] : $statement->fetchAll() as $row) {
+            if (is_array($row)) {
+                $users[] = User::fromRow($row);
+            }
+        }
+
+        return $users;
+    }
+
+    public function countAdmins(): int
+    {
+        $statement = $this->pdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin' AND status = 'active'");
+        $count = $statement === false ? 0 : $statement->fetchColumn();
+
+        return is_numeric($count) ? (int) $count : 0;
+    }
+
+    public function delete(int $id): void
+    {
+        $statement = $this->pdo->prepare('DELETE FROM users WHERE id = :id');
+        $statement->execute(['id' => $id]);
+    }
+
+    public function setRole(int $id, string $role): void
+    {
+        $statement = $this->pdo->prepare('UPDATE users SET role = :role WHERE id = :id');
+        $statement->execute(['role' => $role, 'id' => $id]);
+    }
+
+    public function setStatus(int $id, string $status): void
+    {
+        $statement = $this->pdo->prepare('UPDATE users SET status = :status WHERE id = :id');
+        $statement->execute(['status' => $status, 'id' => $id]);
     }
 
     public function create(string $username, string $email, string $passwordHash, string $role): User
@@ -107,6 +150,18 @@ final class UserRepository implements UserStore
     {
         $statement = $this->pdo->prepare('UPDATE users SET password_hash = :password_hash WHERE id = :id');
         $statement->execute(['password_hash' => $passwordHash, 'id' => $userId]);
+    }
+
+    public function setTotp(int $userId, ?string $secret, bool $enabled): void
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE users SET totp_secret = :secret, totp_enabled = :enabled WHERE id = :id',
+        );
+        $statement->execute([
+            'secret' => $enabled ? $secret : null,
+            'enabled' => $enabled ? 1 : 0,
+            'id' => $userId,
+        ]);
     }
 
     private static function first(mixed $row): ?User

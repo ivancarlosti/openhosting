@@ -13,10 +13,15 @@ application never runs as root; every privileged action goes through `ohctl`.
 | Valkey | Cache, queues and rate limiting (RESP compatible, no Redis packages) |
 | rclone | The only backup transport |
 | `ohctl` | Root CLI, the only privileged entry point (sudo allowlisted) |
+| `ohsite` | Restricted CLI for a site Linux account: info, logs, database export/import |
 | panel | Server-rendered Twig UI in `public/index.php` + `src/Panel`, runs as the unprivileged `openhosting` user |
 | `src/Auth` | Sign-in, lockout, DB sessions and CSRF for the panel |
 | `src/System` | `sudo -n ohctl` bridge (`PrivilegedRunner` / `SudoOhctl`), the only privileged path the panel has |
-| `src/Panel/SiteController.php` | `/sites` read model and the five site mutations, mapped onto `ohctl` |
+| `src/Panel/SiteController.php` | `/sites` read model, site/database/TLS/cron mutations, mapped onto `ohctl` |
+| `src/Database` | per-site MariaDB databases, encrypted passwords, credential check |
+| `src/Certificate` | certbot wrapper and the certificate/key store nginx reads |
+| `src/Backup` | rclone targets, tar.zst + database dumps, retention |
+| `src/Cron` | per-site `/etc/cron.d` jobs |
 | fail2ban + UFW | Host hardening |
 
 ## Directory layout
@@ -26,6 +31,7 @@ application never runs as root; every privileged action goes through `ohctl`.
   current -> releases/20261205143000
   releases/
   shared/.env            root:openhosting 0640
+  shared/panel.sqlite    openhosting:openhosting 0600 (default panel metadata)
   shared/sessions/
 /etc/openhosting/
   secrets/db-root.cnf    0600
@@ -44,9 +50,24 @@ application never runs as root; every privileged action goes through `ohctl`.
   logs/<domain>.access.log, <domain>.error.log, php-error.log
   backups/
   tmp/
+  .openhosting/sites/<domain>.json      0600 metadata for `ohsite`
+  .openhosting/databases/<name>.cnf     0600 database credentials for `ohsite`
 /var/lib/openhosting/state/    installer stage markers
 /var/log/openhosting/          install, panel and per-site logs
 ```
+
+## Panel metadata database
+
+The panel's own inventory — users, sites, sessions, settings, events — lives in
+SQLite by default (`/opt/openhosting/shared/panel.sqlite`, WAL mode), the same
+split CloudPanel uses. Hosted site databases stay on MariaDB 12.3. This means a
+MariaDB crash takes database management and site DB access down, but not the
+panel login or the nginx/PHP/Node/Python sites themselves.
+
+`PANEL_DB_ENGINE=sqlite|mariadb` (`--panel-db=`) selects the store. Existing
+installations without the key keep MariaDB; new installations default to
+SQLite. `database/migrations/sqlite/` mirrors the MariaDB migrations, and
+`Connection::panel()` is the only place that chooses the driver.
 
 ## Per-site isolation
 
@@ -77,6 +98,30 @@ Accounts are never "repaired". Before a site is attached to an existing account
 `LinuxUser::assertUsable()` requires a uid of at least 1000, a primary group with
 the account's own name and a home exactly `/home/<site-user>`; a mismatch is a
 hard error, because adopting `root` or a service account is privilege escalation.
+
+## Site types
+
+`SiteProvisioner::apply()` accepts six types (`SiteType::ALL`):
+
+| Type | Account and home | Extra runtime | Vhost |
+| --- | --- | --- | --- |
+| `php` | yes | PHP-FPM pool in `/etc/php/<version>/fpm/pool.d/<domain>.conf` | `php/generic.tpl` |
+| `wordpress` | yes | same PHP-FPM pool | `wordpress/generic.tpl` |
+| `static` | yes | none; ACLs let the nginx worker read the document root | `static/generic.tpl` |
+| `nodejs` | yes | `openhosting-<domain>.service` systemd unit | `proxy/generic.tpl` → `127.0.0.1:<app_port>` |
+| `python` | yes | same systemd unit mechanism | `proxy/generic.tpl` → `127.0.0.1:<app_port>` |
+| `reverse-proxy` | yes | none | `proxy/generic.tpl` → `<reverse_proxy_url>` |
+
+A static site is the exception to the “one user, one home” privacy rule: nginx
+must open the files itself. `LinuxUser::grantWebServerRead()` adds POSIX ACLs
+(`u:<nginx>:x` on the three parent directories and `u:<nginx>:rX` recursively on
+the document root) instead of widening the `0700` home.
+
+Switching a PHP site to another PHP version allocates a **new loopback port**.
+Reusing the old port fails with `unable to bind listening socket ... Address
+already in use` because the old PHP-FPM master still owns it. The old pool is
+removed only after the new pool and vhost are served; a failed change restores
+the vhost and removes the new pool, leaving the old version untouched.
 
 ## Site provisioning order
 
@@ -123,16 +168,24 @@ created by hand has no row, so the database alone cannot prove a port is free.
 | Route | Method | Behaviour |
 | --- | --- | --- |
 | `/` | `GET` | Dashboard when signed in, otherwise `302` to `/setup` (no account) or `/login` |
-| `/login` | `GET`, `POST` | Sign-in form; `401` on bad credentials, `429` while locked out, `303` to `/` on success |
+| `/login` | `GET`, `POST` | Sign-in form; when TOTP is enabled the password step stores a five-minute pending state and asks for a six-digit code; `401` on bad credentials/code, `429` while locked out, `303` to `/` on success |
 | `/logout` | `POST` | CSRF-checked; destroys the session and redirects to `/login` |
+| `/account/2fa` | `GET`, `POST` | Enrol/disable TOTP for the signed-in account; the secret is stored encrypted with `APP_KEY` |
 | `/setup` | `GET`, `POST` | Creates the first administrator; `404` as soon as one account exists |
 | `/health` | `GET` | Public JSON: version, PHP, hostname, database reachability |
 | `/sites` | `GET` | Site list read from `sites`; `admin` and `site-manager` only, `403` for `user` |
-| `/sites/new` | `GET` | Type chooser; PHP is the only type this release can provision |
-| `/sites/new/php` | `GET`, `POST` | Create form / `site:add:php`; `201` renders the site page once with the generated password, `422` validation, `502` CLI failure |
-| `/sites/{domain}` | `GET` | Detail page: settings, edit form, suspend/resume and delete |
-| `/sites/{domain}/update` | `POST` | `site:update:php` (PHP version, document root, HTTP/3) |
+| `/sites/new` | `GET` | Type chooser: PHP, WordPress, static, Node.js, Python, reverse proxy |
+| `/sites/new/{type}` | `GET`, `POST` | Create form / the matching `site:add:*`; `201` renders the site page once with the generated password, `422` validation, `502` CLI failure |
+| `/sites/{domain}` | `GET` | Detail page: settings, databases, TLS, cron, suspend/resume and delete |
+| `/sites/{domain}/update` | `POST` | `site:update:php` (PHP version, document root, HTTP/3); non-PHP sites answer `422` |
+| `/sites/{domain}/update-app` | `POST` | `site:update:app` for static/Node.js/Python/reverse-proxy settings |
+| `/sites/{domain}/vhost` | `GET`, `POST` | Raw vhost editor (`admin` only); save goes through `site:vhost:save` and `nginx -t` |
 | `/sites/{domain}/suspend`, `/resume` | `POST` | `site:suspend` / `site:resume` |
+| `/sites/{domain}/databases` | `POST` | `db:add` with a generated password; renders it once (`201`) |
+| `/sites/{domain}/databases-delete` | `POST` | `db:delete --force` |
+| `/sites/{domain}/ssl` | `POST` | `site:ssl:install --domain=… [--email=…]` |
+| `/sites/{domain}/crons` | `POST` | `cron:add` |
+| `/sites/{domain}/crons-delete` | `POST` | `cron:delete --force` |
 | `/sites/{domain}/delete` | `POST` | `site:delete --force`, plus `--delete-site-user` only when asked for |
 | anything else | any | `404`, or `405` + `Allow` for an unsupported method on a known route |
 
@@ -176,10 +229,13 @@ production implementation is `SudoOhctl`:
 
 | Panel route | `ohctl` command | Extra guard in the panel |
 | --- | --- | --- |
-| `POST /sites/new/php` | `site:add:php` | password rendered once and never stored; duplicate domain refused before the CLI runs |
+| `POST /sites/new/{type}` | `site:add:{type}` | password rendered once and never stored; duplicate domain refused before the CLI runs |
 | `POST /sites/{domain}/update` | `site:update:php` | an update that changes nothing does not run the CLI at all |
-| `POST /sites/{domain}/suspend` | `site:suspend` | — |
-| `POST /sites/{domain}/resume` | `site:resume` | — |
+| `POST /sites/{domain}/suspend`, `/resume` | `site:suspend` / `site:resume` | — |
+| `POST /sites/{domain}/databases` | `db:add --password-stdin` | generated password is shown once; never in argv |
+| `POST /sites/{domain}/databases-delete` | `db:delete --force` | the database name comes from a dropdown of managed rows |
+| `POST /sites/{domain}/ssl` | `site:ssl:install` | certbot runs over the webroot; a failure leaves the placeholder certificate |
+| `POST /sites/{domain}/crons`, `/crons-delete` | `cron:add` / `cron:delete --force` | jobs always run as the site user |
 | `POST /sites/{domain}/delete` | `site:delete --force` | the domain has to be typed, and `--delete-site-user` is refused while the account still owns another site |
 
 Every mutation is CSRF-checked, restricted to `admin`/`site-manager`, written to
@@ -267,13 +323,13 @@ administrator out.
 
 | Table | Purpose |
 | --- | --- |
-| `users` | Panel accounts, roles (`admin`, `site-manager`, `user`), TOTP, timezone, lockout |
-| `sites` | Domain, site user, type, PHP version, root directory, `http3_enabled` |
-| `user_sites` | Which user may manage which site |
-| `site_databases`, `database_users` | Per-site databases and their credentials (encrypted) |
+| `users` | Panel accounts, roles (`admin`, `site-manager`, `user`), encrypted TOTP secret, timezone, lockout |
+| `sites` | Domain, site user, type, PHP version/port, app port/command, reverse-proxy URL, root directory, `http3_enabled` |
+| `user_sites` | Which `site-manager` may manage which site; `admin` bypasses the list |
+| `site_databases`, `database_users` | Per-site databases and their credentials (AES-256-GCM with `APP_KEY`) |
 | `certificates` | Self-signed and Let's Encrypt certificates per site |
-| `ssh_keys` | Public keys installed for panel users |
-| `cron_jobs` | Site cron entries rendered into `/etc/cron.d/` |
+| `ssh_keys` | Public keys installed for panel users (site keys live in `authorized_keys`) |
+| `cron_jobs` | Site cron entries rendered into `/etc/cron.d/openhosting-<id>` |
 | `backup_targets`, `backup_runs` | rclone targets, schedules, retention and history |
 | `events` | Audit log of every privileged action |
 | `sessions`, `jobs`, `settings` | Sessions, async queue, instance settings |

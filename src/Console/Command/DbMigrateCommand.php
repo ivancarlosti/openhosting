@@ -31,14 +31,15 @@ final class DbMigrateCommand extends Command
         $io = new SymfonyStyle($input, $output);
 
         $migrations = $input->getOption('migrations');
-        $directory = is_string($migrations)
-            ? $migrations
-            : dirname(__DIR__, 3) . '/database/migrations';
 
         try {
             $envFile = $input->getOption('env-file');
             $env = Env::locate(is_string($envFile) ? $envFile : null);
-            $pdo = Connection::fromEnv($env);
+            $engine = strtolower($env->get('PANEL_DB_ENGINE', Connection::PANEL_ENGINE_MARIADB) ?? Connection::PANEL_ENGINE_MARIADB);
+            $directory = is_string($migrations)
+                ? $migrations
+                : dirname(__DIR__, 3) . '/database/migrations' . ($engine === Connection::PANEL_ENGINE_SQLITE ? '/sqlite' : '');
+            $pdo = Connection::panel($env);
             $migrator = new Migrator($pdo, $directory);
 
             $pending = $migrator->pending();

@@ -42,7 +42,9 @@ CREATE TABLE users (
     status TEXT NOT NULL DEFAULT 'active',
     failed_login_attempts INTEGER NOT NULL DEFAULT 0,
     locked_until TEXT NULL,
-    last_login_at TEXT NULL
+    last_login_at TEXT NULL,
+    totp_secret TEXT NULL,
+    totp_enabled INTEGER NOT NULL DEFAULT 0
 )
 SQL);
         $this->users = new UserRepository($this->pdo);

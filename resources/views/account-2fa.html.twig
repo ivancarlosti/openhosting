@@ -1,0 +1,79 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <p class="breadcrumb"><a href="/">Dashboard</a> / Security</p>
+    <h1>Two-factor authentication</h1>
+    <p class="lede">
+        TOTP protects the panel account <code>{{ account.username }}</code> with a
+        six-digit code from an authenticator app (Aegis, 1Password, Google
+        Authenticator, …). The password remains the first factor.
+    </p>
+
+    {% if errors is not empty %}
+        <ul class="flash flash-error">
+            {% for problem in errors %}
+                <li>{{ problem }}</li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    {% if totp_enabled %}
+        <section class="cards">
+            <article class="card">
+                <h2>Enabled</h2>
+                <p class="lede">This account requires a code at every sign-in.</p>
+                <p class="hint">
+                    Recovery: <code>sudo ohctl user:2fa:disable --username={{ account.username }}</code>
+                </p>
+            </article>
+
+            <article class="card card-danger">
+                <h2>Disable TOTP</h2>
+                <p class="lede">Confirm with the account password.</p>
+                <form method="post" action="/account/2fa">
+                    <input type="hidden" name="_token" value="{{ csrf }}">
+                    <input type="hidden" name="action" value="disable">
+
+                    <label for="password">Password</label>
+                    <input id="password" name="password" type="password" autocomplete="current-password" required>
+
+                    <button class="danger" type="submit">Disable two-factor authentication</button>
+                </form>
+            </article>
+        </section>
+    {% else %}
+        <section class="cards">
+            <article class="card">
+                <h2>1. Add the secret</h2>
+                <p class="lede">Add this account to the authenticator app manually, or open the URI below.</p>
+                <dl>
+                    <dt>Account</dt>
+                    <dd><code>{{ account.username }}</code></dd>
+                    <dt>Secret (base32)</dt>
+                    <dd><code class="secret">{{ totp_secret }}</code></dd>
+                    <dt>otpauth URI</dt>
+                    <dd><code class="secret">{{ totp_uri }}</code></dd>
+                </dl>
+                <p class="hint">
+                    The secret is stored encrypted with the panel's <code>APP_KEY</code>.
+                    Treat it like a password until TOTP is enabled.
+                </p>
+            </article>
+
+            <article class="card">
+                <h2>2. Confirm a code</h2>
+                <p class="lede">Enter the current six-digit code to prove the app is configured.</p>
+                <form method="post" action="/account/2fa" autocomplete="off">
+                    <input type="hidden" name="_token" value="{{ csrf }}">
+                    <input type="hidden" name="action" value="enable">
+
+                    <label for="otp">Authentication code</label>
+                    <input id="otp" name="otp" type="text" inputmode="numeric" pattern="[0-9]{6}"
+                           maxlength="6" autocomplete="one-time-code" required autofocus>
+
+                    <button type="submit">Enable two-factor authentication</button>
+                </form>
+            </article>
+        </section>
+    {% endif %}
+{% endblock %}

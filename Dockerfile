@@ -8,9 +8,9 @@ ENV COMPOSER_ALLOW_SUPERUSER=1 \
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
-      git unzip libonig-dev libzip-dev default-mysql-client \
+      git unzip libonig-dev libzip-dev libsqlite3-dev default-mysql-client \
       nginx-light shellcheck \
- && docker-php-ext-install -j"$(nproc)" pdo_mysql mbstring zip \
+ && docker-php-ext-install -j"$(nproc)" pdo_mysql pdo_sqlite mbstring zip \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/*
 # nginx-light and shellcheck are included so the image can validate rendered

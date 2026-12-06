@@ -26,6 +26,8 @@ final class User
         public readonly int $failedLoginAttempts = 0,
         public readonly ?DateTimeImmutable $lockedUntil = null,
         public readonly ?DateTimeImmutable $lastLoginAt = null,
+        public readonly bool $totpEnabled = false,
+        public readonly ?string $totpSecret = null,
     ) {
     }
 
@@ -44,6 +46,8 @@ final class User
             failedLoginAttempts: (int) ($row['failed_login_attempts'] ?? 0),
             lockedUntil: self::timestamp($row['locked_until'] ?? null),
             lastLoginAt: self::timestamp($row['last_login_at'] ?? null),
+            totpEnabled: (int) ($row['totp_enabled'] ?? 0) === 1,
+            totpSecret: is_string($row['totp_secret'] ?? null) && $row['totp_secret'] !== '' ? $row['totp_secret'] : null,
         );
     }
 

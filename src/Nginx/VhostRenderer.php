@@ -6,6 +6,7 @@ namespace OpenHosting\Nginx;
 
 use OpenHosting\Support\DomainValidator;
 use OpenHosting\Support\Template;
+use RuntimeException;
 
 /**
  * Renders CloudPanel-compatible vhost templates.
@@ -42,7 +43,8 @@ final class VhostRenderer
      *     rootDirectory?: string,
      *     http3?: bool,
      *     altSvc?: bool,
-     *     template?: string
+     *     template?: string,
+     *     acmeWebroot?: string
      * } $site
      */
     public function renderPhpSite(array $site): string
@@ -75,7 +77,119 @@ final class VhostRenderer
                 ? 'add_header Alt-Svc \'h3=":443"; ma=86400\' always;'
                 : '# Alt-Svc is announced after a trusted certificate is installed',
             'root_directory' => $rootDirectory,
+            'acme_webroot' => rtrim($site['acmeWebroot'] ?? '/var/lib/openhosting/acme', '/'),
         ]);
+    }
+
+    /**
+     * A static site: no PHP-FPM, no proxy, nginx serves the document root.
+     *
+     * @param array{
+     *     domain: string,
+     *     root: string,
+     *     siteUser: string,
+     *     rootDirectory?: string,
+     *     http3?: bool,
+     *     altSvc?: bool,
+     *     acmeWebroot?: string
+     * } $site
+     */
+    public function renderStaticSite(array $site): string
+    {
+        $domain = DomainValidator::assertDomain($site['domain']);
+        $root = rtrim($site['root'], '/');
+        $http3 = $site['http3'] ?? true;
+        $altSvc = $site['altSvc'] ?? true;
+
+        $header = json_encode([
+            'rootDirectory' => $site['rootDirectory'] ?? 'public',
+            'siteType' => 'static',
+            'http3' => $http3,
+        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+        return $this->render('static/generic.tpl', $this->siteVariables($site) + [
+            'header' => $header,
+            'server_name' => $domain,
+            'root' => $root,
+            'http3' => $http3 ? 'on' : 'off',
+            'alt_svc_header' => self::altSvc($altSvc),
+            'acme_webroot' => rtrim($site['acmeWebroot'] ?? '/var/lib/openhosting/acme', '/'),
+        ]);
+    }
+
+    /**
+     * A reverse-proxy, Node.js or Python site: nginx proxies every request to
+     * an upstream application and serves the ACME challenge itself.
+     *
+     * @param array{
+     *     domain: string,
+     *     root: string,
+     *     siteUser: string,
+     *     proxyTarget?: string,
+     *     appPort?: int,
+     *     siteType?: string,
+     *     rootDirectory?: string,
+     *     http3?: bool,
+     *     altSvc?: bool,
+     *     acmeWebroot?: string
+     * } $site
+     */
+    public function renderProxySite(array $site): string
+    {
+        $domain = DomainValidator::assertDomain($site['domain']);
+        $root = rtrim($site['root'], '/');
+        $http3 = $site['http3'] ?? true;
+        $altSvc = $site['altSvc'] ?? true;
+        $type = $site['siteType'] ?? 'reverse-proxy';
+        $target = trim($site['proxyTarget'] ?? '');
+
+        if ($target === '' && isset($site['appPort'])) {
+            $target = 'http://127.0.0.1:' . $site['appPort'];
+        }
+
+        if ($target === '') {
+            throw new RuntimeException('A proxy vhost needs a proxy target or an application port.');
+        }
+
+        $header = json_encode([
+            'rootDirectory' => $site['rootDirectory'] ?? 'public',
+            'siteType' => $type,
+            'appPort' => $site['appPort'] ?? null,
+            'http3' => $http3,
+        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+
+        return $this->render('proxy/generic.tpl', $this->siteVariables($site) + [
+            'header' => $header,
+            'server_name' => $domain,
+            'root' => $root,
+            'proxy_target' => $target,
+            'http3' => $http3 ? 'on' : 'off',
+            'alt_svc_header' => self::altSvc($altSvc),
+            'acme_webroot' => rtrim($site['acmeWebroot'] ?? '/var/lib/openhosting/acme', '/'),
+        ]);
+    }
+
+    /**
+     * @param array<string, mixed> $site
+     *
+     * @return array<string, string>
+     */
+    private function siteVariables(array $site): array
+    {
+        $domain = DomainValidator::assertDomain($site['domain']);
+
+        return [
+            'site_user' => (string) $site['siteUser'],
+            'nginx_access_log' => sprintf('/home/%s/logs/%s.access.log', $site['siteUser'], $domain),
+            'nginx_error_log' => sprintf('/home/%s/logs/%s.error.log', $site['siteUser'], $domain),
+        ];
+    }
+
+    private static function altSvc(bool $altSvc): string
+    {
+        return $altSvc
+            ? 'add_header Alt-Svc \'h3=":443"; ma=86400\' always;'
+            : '# Alt-Svc is announced after a trusted certificate is installed';
     }
 
     /**

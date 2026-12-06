@@ -30,7 +30,8 @@
     }
   },
   "bin": [
-    "bin/ohctl"
+    "bin/ohctl",
+    "bin/ohsite"
   ],
   "config": {
     "sort-packages": true,

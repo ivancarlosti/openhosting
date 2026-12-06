@@ -1,0 +1,90 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <p class="breadcrumb"><a href="/sites/new">New site</a> / {{ type_label }}</p>
+    <h1>New {{ type_label }} site</h1>
+    <p class="lede">
+        One submission creates the site user, the document root and the nginx vhost.
+        {% if type == 'nodejs' or type == 'python' %}
+            A systemd unit starts your application on the loopback port below.
+        {% elseif type == 'wordpress' %}
+            The site is WordPress-ready; add a database from the site page after it is created.
+        {% elseif type == 'reverse-proxy' %}
+            nginx proxies every request to the upstream you enter.
+        {% elseif type == 'static' %}
+            nginx serves the files directly; there is no PHP or application process.
+        {% endif %}
+    </p>
+
+    {% if errors is not empty %}
+        <ul class="flash flash-error">
+            {% for problem in errors %}
+                <li>{{ problem }}</li>
+            {% endfor %}
+        </ul>
+    {% endif %}
+
+    <form class="formcard" method="post" action="/sites/new/{{ type }}" autocomplete="off">
+        <input type="hidden" name="_token" value="{{ csrf }}">
+
+        <label for="domain">Domain</label>
+        <input id="domain" name="domain" type="text" inputmode="url" placeholder="example.com"
+               value="{{ values.domain }}" required autofocus>
+        <p class="hint">DNS has to point at this server before the certificate can be trusted.</p>
+
+        <label for="site_user">Site user</label>
+        <input id="site_user" name="site_user" type="text" placeholder="example"
+               value="{{ values.site_user }}">
+        <p class="hint">Leave empty to derive it from the domain.</p>
+
+        <label for="site_user_password">Site user password</label>
+        <input id="site_user_password" name="site_user_password" type="text"
+               value="{{ values.site_user_password }}" spellcheck="false">
+        <p class="hint">Shown once after creation, never stored in the panel database. Clear it to lock the account and use an SSH key.</p>
+
+        {% if type == 'nodejs' or type == 'python' %}
+            <label for="app_port">Application port</label>
+            <input id="app_port" name="app_port" type="text" inputmode="numeric" placeholder="3000"
+                   value="{{ values.app_port }}">
+            <p class="hint">Loopback port the application listens on. Leave empty for the first free port in 3000-3999.</p>
+
+            <label for="app_command">Application command</label>
+            <input id="app_command" name="app_command" type="text" spellcheck="false"
+                   value="{{ values.app_command }}">
+            <p class="hint">Command systemd runs from the document root, for example <code>/usr/bin/node index.js</code> or <code>/usr/bin/python3 app.py</code>.</p>
+        {% endif %}
+
+        {% if type == 'reverse-proxy' %}
+            <label for="proxy_url">Upstream URL</label>
+            <input id="proxy_url" name="proxy_url" type="url" placeholder="http://127.0.0.1:3000"
+                   value="{{ values.proxy_url }}" required>
+            <p class="hint">Every request is proxied to this URL.</p>
+        {% endif %}
+
+        {% if type == 'wordpress' %}
+            <label for="php">PHP version</label>
+            <select id="php" name="php">
+                {% for version in php_versions %}
+                    <option value="{{ version }}"{% if version == values.php %} selected{% endif %}>PHP {{ version }}</option>
+                {% endfor %}
+            </select>
+        {% endif %}
+
+        <label for="root_directory">Document root</label>
+        <input id="root_directory" name="root_directory" type="text" value="{{ values.root_directory }}">
+        <p class="hint">Directory inside the site root that nginx serves, relative to <code>htdocs/&lt;domain&gt;</code>.</p>
+
+        <label class="check" for="http3">
+            <input id="http3" name="http3" type="checkbox" value="1"{% if values.http3 %} checked{% endif %}>
+            Write the HTTP/3 (QUIC) listeners
+        </label>
+
+        <label for="ssh_key">SSH public keys</label>
+        <textarea id="ssh_key" name="ssh_key" rows="3" spellcheck="false" placeholder="ssh-ed25519 AAAA... you@laptop">{{ values.ssh_key }}</textarea>
+        <p class="hint">One key per line; they are added to the site user's <code>authorized_keys</code>.</p>
+
+        <button type="submit">Create the site</button>
+    </form>
+
+    <p class="hint"><a href="/sites">Cancel</a></p>
+{% endblock %}

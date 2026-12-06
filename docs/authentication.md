@@ -113,19 +113,42 @@ URL a `user` may not see answers `403` and not `404` — it never leaks whether 
 domain exists. Every mutation additionally requires the CSRF token, and the
 create/update/delete forms carry it in a hidden field.
 
-Scoping a `site-manager` to the sites listed in `user_sites` is **not**
-implemented: any `site-manager` may manage every site.
+A `site-manager` is scoped to the sites in `user_sites`: the list, the
+dashboard counters and every detail/action route only see or accept assigned
+sites. An unassigned site answers `403`, not `404`. `admin` sees every site. A
+site created by a `site-manager` through the panel is assigned to that account;
+assignment is managed from the CLI:
+
+```bash
+sudo ohctl user:site:assign --username=jane --domain=example.com
+sudo ohctl user:site:list   --username=jane
+sudo ohctl user:site:remove --username=jane --domain=example.com
+```
+
+## Two-factor authentication (TOTP)
+
+TOTP is implemented end to end:
+
+1. Open **2FA** in the top navigation. The panel generates a base32 secret and
+   an `otpauth://` URI; add it to an authenticator app.
+2. Enter the current six-digit code. The secret is encrypted with `APP_KEY`
+   and stored in `users.totp_secret`; `users.totp_enabled` becomes `1`.
+3. At the next sign-in, the password is verified first. The session then holds
+   only a five-minute **pending** user id, not an authenticated session, until
+   the code is accepted.
+4. A wrong code increments the same lockout counter as a wrong password. A
+   correct code writes `last_login_at` and rotates the session id.
+5. Recovery is root-only: `sudo ohctl user:2fa:disable --username=jane
+   --force`. Disabling from the panel requires the account password.
+
+The verifier is RFC 6238 SHA-1, six digits, 30-second period, ±1 step; the
+`TotpTest` vectors come from the RFC.
 
 ## Not implemented yet
 
-* **TOTP 2FA.** `users.totp_secret` and `users.totp_enabled` exist, but there is
-  no enrolment screen, no verification step and no RFC 6238 vector test.
-  `docs/security.md` marks it as pending rather than claiming it works.
 * **Password reset by e-mail.** There is no outbound mail configuration; a
-  forgotten password is an `ohctl user:create` (or a direct `password_hash`
-  update) away.
+  forgotten password is an `ohctl user:create` or `ohctl user:password` away.
 * **Valkey-backed per-IP rate limiting.** Per-IP abuse is handled by the
   fail2ban dashboard jail; per-account abuse by the lockout above.
-* **Roles in the UI.** Roles are enforced on the `/sites` screens (see above) and
-  shown in the topbar, but a `site-manager` is not yet scoped to `user_sites` and
-  there are no per-site permissions beyond the role gate.
+* **A users screen.** Role changes and `user_sites` assignment are CLI-only for
+  now; the panel enforces them.

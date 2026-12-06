@@ -7,6 +7,7 @@ namespace OpenHosting\Console\Command;
 use InvalidArgumentException;
 use OpenHosting\Site\SiteRepository;
 use OpenHosting\Site\SiteSummary;
+use OpenHosting\Site\SiteType;
 use OpenHosting\Support\DomainValidator;
 use RuntimeException;
 use Symfony\Component\Console\Command\Command;
@@ -102,14 +103,42 @@ abstract class AbstractSiteCommand extends Command
      */
     protected function row(SiteSummary $site): array
     {
-        return [
+        $row = [
             'Site user' => $site->siteUser,
+            'Type' => $site->siteType,
             'Document root' => $site->documentRoot(),
-            'PHP' => $site->phpVersion,
-            'Pool port' => $site->phpFpmPort === null ? '(not stored)' : '127.0.0.1:' . $site->phpFpmPort,
-            'HTTP/3' => $site->http3 ? 'enabled' : 'disabled',
-            'Status' => $site->status,
-            'URL' => $site->url(),
         ];
+
+        if ($site->isPhp()) {
+            $row['PHP'] = $site->phpVersion ?? '(not stored)';
+            $row['Pool port'] = $site->phpFpmPort === null ? '(not stored)' : '127.0.0.1:' . $site->phpFpmPort;
+        } elseif ($site->isApplication()) {
+            $row['Application'] = sprintf('%s on 127.0.0.1:%s', $site->appCommand ?? '(no command)', $site->appPort ?? '?');
+        } elseif ($site->siteType === SiteType::REVERSE_PROXY) {
+            $row['Upstream'] = $site->reverseProxyUrl ?? '(not stored)';
+        }
+
+        $row['HTTP/3'] = $site->http3 ? 'enabled' : 'disabled';
+        $row['Status'] = $site->status;
+        $row['URL'] = $site->url();
+
+        return $row;
+    }
+
+    /**
+     * `SymfonyStyle::table()` wants one array per row; `row()` is keyed by the
+     * setting name, which is handy for the JSON output but not for the table.
+     *
+     * @return list<array{0: string, 1: string}>
+     */
+    protected function rows(SiteSummary $site): array
+    {
+        $rows = [];
+
+        foreach ($this->row($site) as $setting => $value) {
+            $rows[] = [$setting, $value];
+        }
+
+        return $rows;
     }
 }

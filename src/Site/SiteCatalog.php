@@ -22,6 +22,19 @@ interface SiteCatalog
     public function find(string $domain): ?SiteSummary;
 
     /**
+     * Sites a panel `site-manager` is allowed to see. `admin` uses `all()`.
+     *
+     * @return list<SiteSummary> ordered by domain
+     */
+    public function allForUser(int $userId): array;
+
+    public function canManage(int $userId, string $domain): bool;
+
+    public function assignUser(int $userId, string $domain): void;
+
+    public function unassignUser(int $userId, string $domain): void;
+
+    /**
      * How many sites one Linux account owns; deleting that account would take
      * the other sites with it.
      */

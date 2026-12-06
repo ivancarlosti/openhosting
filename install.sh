@@ -41,6 +41,10 @@ OH_BIN="/usr/local/bin"
 OH_PHP_CLI="${OH_PHP_CLI:-8.5}"
 OH_PHP_VERSIONS="${OH_PHP_VERSIONS:-8.2 8.3 8.4 8.5 8.6}"
 OH_PANEL_PORT="${OH_PANEL_PORT:-8443}"
+# Panel metadata: SQLite by default (CloudPanel-style, survives a MariaDB
+# outage); set PANEL_DB_ENGINE=mariadb or --panel-db=mariadb to keep the
+# historical layout. Hosted site databases always stay on MariaDB.
+OH_PANEL_DB_ENGINE="${OH_PANEL_DB_ENGINE:-sqlite}"
 OH_NGINX_SOURCE="${OH_NGINX_SOURCE:-auto}"
 OH_VALKEY_SOURCE="${OH_VALKEY_SOURCE:-auto}"
 OH_SWAP="${OH_SWAP:-1}"
@@ -276,6 +280,8 @@ Options:
   --verbose            trace commands
   --no-swap            do not create a swap file
   --panel-port=PORT    panel HTTPS port (default 8443)
+  --panel-db=sqlite|mariadb
+                       panel metadata store (default sqlite, CloudPanel-style)
   --nginx=auto|distro|nginx.org
                        which nginx build to use (auto detects HTTP/3 support)
   --valkey=auto|distro|source
@@ -284,6 +290,7 @@ Options:
 
 Environment:
   DB_ENGINE            MARIADB_12.3 (default). MySQL is not supported.
+  PANEL_DB_ENGINE      sqlite (default) or mariadb, for the panel metadata only
   OPENHOSTING_VERSION  release tag or branch to deploy (default main)
   OPENHOSTING_SRC      deploy from a local checkout instead of a tarball
 EOF
@@ -297,6 +304,7 @@ parse_args() {
       --verbose)     OH_VERBOSE=1 ;;
       --no-swap)     OH_SWAP=0 ;;
       --panel-port=*) OH_PANEL_PORT="${1#*=}" ;;
+      --panel-db=*)  OH_PANEL_DB_ENGINE="${1#*=}" ;;
       --nginx=*)     OH_NGINX_SOURCE="${1#*=}" ;;
       --valkey=*)    OH_VALKEY_SOURCE="${1#*=}" ;;
       -h|--help)     usage; exit 0 ;;
@@ -304,6 +312,10 @@ parse_args() {
     esac
     shift
   done
+  case "$OH_PANEL_DB_ENGINE" in
+    sqlite|mariadb) ;;
+    *) die "PANEL_DB_ENGINE/--panel-db must be sqlite or mariadb, not '${OH_PANEL_DB_ENGINE}'." ;;
+  esac
 }
 
 mark_done() {
@@ -665,7 +677,7 @@ install_base_packages() {
     curl wget sudo cron nano fail2ban python3-systemd python3-pyinotify
     nftables iptables putty-tools gnupg
     ca-certificates lsb-release unzip chrony locales-all ufw rclone git acl
-    rsync openssl iproute2 logrotate certbot
+    rsync openssl iproute2 logrotate certbot zstd
   )
   info "Installing base packages"
   apt_install "${packages[@]}"
@@ -679,7 +691,7 @@ install_base_packages() {
 
 php_extension_candidates() {
   printf '%s\n' \
-    cli fpm common mysql curl gd mbstring intl xml zip bcmath soap opcache imagick redis readline
+    cli fpm common mysql curl gd mbstring intl xml zip bcmath soap opcache imagick redis readline sqlite3
 }
 
 install_php_versions() {
@@ -700,7 +712,48 @@ install_php_versions() {
   apt_install "${requested[@]}"
   command -v "php${OH_PHP_CLI}" >/dev/null 2>&1 \
     || die "PHP ${OH_PHP_CLI} CLI was not installed; it is required by the OpenHosting panel."
+  configure_php_fpm_graceful
   mark_done php
+}
+
+# PHP-FPM's master kills in-flight requests on a reload when
+# process_control_timeout is 0 (the shipped default). A site:add:php, a PHP
+# version switch or a pool change would therefore answer a live request with
+# 502 - including the panel request that is running the CLI when it changes a
+# PHP 8.5 pool. Ten seconds is long enough for a normal request to finish and
+# restores the graceful-reload contract every control panel needs.
+configure_php_fpm_graceful() {
+  local version conf
+  for version in $(php_versions); do
+    conf="/etc/php/${version}/fpm/php-fpm.conf"
+    if is_dry_run; then
+      log "DRY-RUN: set process_control_timeout = 10s in ${conf}"
+      continue
+    fi
+    [[ -f "$conf" ]] || continue
+    if grep -qE '^[[:space:]]*process_control_timeout[[:space:]]*=' "$conf"; then
+      sed -i 's/^[[:space:]]*process_control_timeout[[:space:]]*=.*/process_control_timeout = 10s/' "$conf"
+    elif grep -qE '^[[:space:]]*;process_control_timeout[[:space:]]*=' "$conf"; then
+      sed -i 's/^[[:space:]]*;process_control_timeout[[:space:]]*=.*/process_control_timeout = 10s/' "$conf"
+    else
+      sed -i '/^\[global\]/a process_control_timeout = 10s' "$conf"
+    fi
+    # Every site version must be running before a site is attached to it: a
+    # pool write only reloads the service, and "systemctl reload" refuses an
+    # inactive unit. apt's auto-start is suppressed on some hosts, so start and
+    # enable each version explicitly.
+    systemctl enable "php${version}-fpm" >/dev/null 2>&1 || true
+    if ! systemctl is-active --quiet "php${version}-fpm"; then
+      systemctl start "php${version}-fpm" >/dev/null 2>&1 || true
+    elif [[ "$OH_UPDATE" == "1" ]]; then
+      # Reload is graceful; the new signal handling takes effect on the next
+      # natural restart but no live site is interrupted by the update itself.
+      systemctl reload "php${version}-fpm" >/dev/null 2>&1 || true
+    else
+      systemctl restart "php${version}-fpm" >/dev/null 2>&1 || true
+    fi
+  done
+  ok "PHP-FPM reloads are graceful (process_control_timeout = 10s)"
 }
 
 install_nginx() {
@@ -1188,13 +1241,20 @@ deploy_panel() {
 
 write_panel_config() {
   local env_file="${OH_APP_DIR}/shared/.env" app_key db_password fqdn
+  local panel_db_path="${OH_APP_DIR}/shared/panel.sqlite"
   if [[ -f "$env_file" ]]; then
     ok "Panel configuration already present at ${env_file}"
     return 0
   fi
   if is_dry_run; then
-    log "DRY-RUN: write ${env_file}"
+    log "DRY-RUN: write ${env_file} (panel metadata: ${OH_PANEL_DB_ENGINE})"
     return 0
+  fi
+  if [[ "$OH_PANEL_DB_ENGINE" == "sqlite" ]]; then
+    install -d -m 0775 "${OH_APP_DIR}/shared"
+    [[ -f "$panel_db_path" ]] || : >"$panel_db_path"
+    chown "${OH_USER}:${OH_USER}" "$panel_db_path"
+    chmod 0600 "$panel_db_path"
   fi
   app_key="$(random_password 48)"
   db_password="$(awk -F= '/^password=/{print $2; exit}' "$(panel_db_cnf)")"
@@ -1213,6 +1273,9 @@ DB_PORT=3306
 DB_DATABASE=openhosting
 DB_USERNAME=openhosting
 DB_PASSWORD=${db_password}
+
+PANEL_DB_ENGINE=${OH_PANEL_DB_ENGINE}
+PANEL_DB_PATH=${panel_db_path}
 
 VALKEY_HOST=127.0.0.1
 VALKEY_PORT=6379
@@ -1288,6 +1351,7 @@ configure_panel_fpm() {
   read -r worker_user worker_group <<<"$(nginx_worker_account)"
   if is_dry_run; then
     log "DRY-RUN: write ${pool_dir}/openhosting.conf (socket ${worker_user}:${worker_group} 0660)"
+    log "DRY-RUN: write /etc/systemd/system/php${OH_PHP_CLI}-fpm.service.d/openhosting.conf (ProtectSystem=no)"
     return 0
   fi
   [[ -d "$pool_dir" ]] || die "PHP-FPM pool directory ${pool_dir} is missing; PHP ${OH_PHP_CLI} FPM was not installed."
@@ -1321,6 +1385,21 @@ configure_panel_fpm() {
     'php_admin_value[expose_php] = Off' \
     "php_admin_value[open_basedir] = ${OH_APP_DIR}:${OH_HOME}:/tmp:/usr/share/php" \
     | write_file "${pool_dir}/openhosting.conf" 0644
+  # Sury's php-fpm unit ships ProtectSystem=full, which mounts /etc read-only
+  # inside the service's mount namespace. The panel deliberately reaches root
+  # through sudo ohctl, and that child inherits the namespace: useradd, nginx
+  # vhost writes and php-fpm pool writes all fail with EROFS ("useradd: cannot
+  # lock /etc/passwd") even though the panel is allowed to run them. The panel
+  # holds root capability by design, so the sandbox cannot apply to it; site
+  # pools still run as unprivileged users and file permissions remain enforced.
+  install -d -m 0755 "/etc/systemd/system/php${OH_PHP_CLI}-fpm.service.d"
+  printf '%s\n' \
+    '[Service]' \
+    '# Managed by OpenHosting: the panel runs in this FPM service and needs' \
+    '# sudo ohctl to write /etc (users, nginx vhosts, PHP-FPM pools).' \
+    'ProtectSystem=no' \
+    | write_file "/etc/systemd/system/php${OH_PHP_CLI}-fpm.service.d/openhosting.conf" 0644
+  oh_run systemctl daemon-reload
   oh_run systemctl enable "php${OH_PHP_CLI}-fpm"
   oh_run systemctl restart "php${OH_PHP_CLI}-fpm"
   # A wrong owner is invisible to "nginx -t", to systemctl and to the pool log;
@@ -1955,16 +2034,18 @@ verify_installation() {
   if nginx_has_http3; then
     ok "nginx $(nginx_version) supports HTTP/3 (QUIC on 443/udp)"
   else
-    warn "nginx does not support HTTP/3; run 'ohctl site:set:http3' after switching to nginx.org"
+    warn "nginx does not support HTTP/3; switch to nginx.org, then run 'ohctl site:update:php --domain=<domain> --http3' for each site"
   fi
   assert_time_sync
   mark_done verified
 }
 
 print_summary() {
-  local fqdn url
+  local fqdn url panel_engine
   fqdn="$(hostname -f 2>/dev/null || hostname)"
   url="https://${fqdn}:${OH_PANEL_PORT}"
+  panel_engine="$(sed -n 's/^PANEL_DB_ENGINE=//p' "${OH_APP_DIR}/shared/.env" 2>/dev/null | tail -n 1 || true)"
+  panel_engine="${panel_engine:-${OH_PANEL_DB_ENGINE:-mariadb}}"
   printf '\n' >&2
   printf '%s%s is installed%s\n' "$c_green$c_bold" "$OH_NAME" "$c_reset" >&2
   printf '  Panel:      %s\n' "$url" >&2
@@ -1972,7 +2053,8 @@ print_summary() {
   printf '  Logs:       %s\n' "$OH_LOG_DIR" >&2
   printf '  PHP:        sites %s | panel %s\n' "${OH_PHP_VERSIONS// /, }" "$OH_PHP_CLI" >&2
   printf '  Platform:   %s %s (%s) %s\n' "$OH_OS_ID" "$OH_OS_VERSION" "$OH_OS_CODENAME" "$OH_ARCH" >&2
-  printf '  Database:   MariaDB %s\n' "$(mariadb_series)" >&2
+  printf '  Database:   MariaDB %s (site databases)\n' "$(mariadb_series)" >&2
+  printf '  Panel DB:   %s\n' "$panel_engine" >&2
   printf '  Cache:      Valkey (127.0.0.1:6379)\n' >&2
   printf '  HTTP/3:     enabled by default (443/udp), activates with a trusted certificate\n' >&2
   printf '\n' >&2

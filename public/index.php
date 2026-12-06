@@ -20,7 +20,10 @@ use OpenHosting\Auth\Session;
 use OpenHosting\Auth\SessionStore;
 use OpenHosting\Auth\UserRepository;
 use OpenHosting\Console\Application;
+use OpenHosting\Cron\CronManager;
 use OpenHosting\Database\Connection;
+use OpenHosting\Database\CredentialCipher;
+use OpenHosting\Database\DatabaseManager;
 use OpenHosting\Panel\FrontController;
 use OpenHosting\Panel\PanelResponse;
 use OpenHosting\Panel\PanelStatus;
@@ -69,7 +72,7 @@ $pdo = null;
 
 if ($env !== null) {
     try {
-        $pdo = Connection::fromEnv($env);
+        $pdo = Connection::panel($env);
         $pdo->query('SELECT 1');
     } catch (Throwable $exception) {
         error_log('OpenHosting panel: database unavailable: ' . $exception->getMessage());
@@ -86,9 +89,12 @@ try {
     $session->start();
 
     $status = PanelStatus::fromEnv($env, $pdo, Application::VERSION);
-    $auth = $pdo === null ? null : new AuthService(new UserRepository($pdo));
+    $cipher = $env === null ? null : CredentialCipher::fromEnv($env);
+    $auth = $pdo === null ? null : new AuthService(new UserRepository($pdo), cipher: $cipher);
     $events = $pdo === null ? null : new EventLog($pdo);
     $catalog = $pdo === null ? null : new SiteRepository($pdo);
+    $databases = DatabaseManager::open();
+    $crons = CronManager::open();
 
     // The panel never touches nginx or passwd itself: /sites runs "sudo -n ohctl",
     // the same commands and the same validations an SSH session gets.
@@ -101,6 +107,8 @@ try {
             $auth,
             $session,
             $events,
+            $databases,
+            $crons,
         );
 
     $response = (new FrontController(

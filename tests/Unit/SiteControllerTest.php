@@ -130,6 +130,48 @@ final class SiteControllerTest extends TestCase
 
 
 
+    public function testASiteManagerOnlySeesAssignedSites(): void
+    {
+        $this->signIn('site-manager');
+        $user = $this->users->findByLogin('operator');
+        $this->catalog->create('assigned.example.com', 'assigned-user');
+        $this->catalog->create('other.example.com', 'other-user');
+        self::assertNotNull($user);
+        $this->catalog->assignUser($user->id, 'assigned.example.com');
+
+        $response = $this->controller()->handle('GET', '/sites');
+
+        self::assertSame(200, $response->status);
+        self::assertStringContainsString('assigned.example.com', $response->body);
+        self::assertStringNotContainsString('other.example.com', $response->body);
+    }
+
+    public function testASiteManagerCannotOpenAnUnassignedSite(): void
+    {
+        $this->signIn('site-manager');
+        $this->catalog->create('other.example.com', 'other-user');
+
+        $response = $this->controller()->handle('GET', '/sites/other.example.com');
+
+        self::assertSame(403, $response->status);
+        self::assertStringContainsString('not assigned', $response->body);
+    }
+
+    public function testASiteManagerCreatingASiteGetsItAssigned(): void
+    {
+        $this->signIn('site-manager');
+        $this->fakeOhctl();
+        $user = $this->users->findByLogin('operator');
+        self::assertNotNull($user);
+
+        $response = $this->controller()->handle('POST', '/sites/new/php', $this->form([
+            'domain' => 'new.example.com',
+        ]));
+
+        self::assertSame(201, $response->status);
+        self::assertTrue($this->catalog->canManage($user->id, 'new.example.com'));
+    }
+
     public function testTheListRendersEverySite(): void
     {
         $this->signIn();
@@ -631,6 +673,179 @@ final class SiteControllerTest extends TestCase
 
         self::assertSame([], $this->privileged->runs);
     }
+    public function testTheNewSitePageLinksEverySupportedType(): void
+    {
+        $this->signIn();
+
+        $response = $this->controller()->handle('GET', '/sites/new');
+
+        self::assertSame(200, $response->status);
+
+        foreach (['php', 'wordpress', 'static', 'nodejs', 'python', 'reverse-proxy'] as $type) {
+            self::assertStringContainsString('/sites/new/' . $type, $response->body);
+        }
+    }
+
+    public function testTheStaticFormRendersWithoutApplicationFields(): void
+    {
+        $this->signIn();
+
+        $response = $this->controller()->handle('GET', '/sites/new/static');
+
+        self::assertSame(200, $response->status);
+        self::assertStringContainsString('action="/sites/new/static"', $response->body);
+        self::assertStringNotContainsString('Application port', $response->body);
+        self::assertStringContainsString('name="_token"', $response->body);
+    }
+
+    public function testCreatingAStaticSiteRunsTheStaticCommand(): void
+    {
+        $this->signIn();
+
+        $response = $this->controller()->handle('POST', '/sites/new/static', $this->form([
+            'domain' => 'static.example.com',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('site:add:static', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=static.example.com', $this->privileged->lastArguments());
+        self::assertStringContainsString('--site-user-password-stdin', $this->privileged->lastArguments());
+        self::assertSame(self::PASSWORD . "\n", $this->privileged->last()['input']);
+    }
+
+    public function testCreatingADatabaseFromTheSitePageRunsDbAddAndShowsThePasswordOnce(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/databases', $this->form([
+            'db_name' => 'example_db',
+            'db_user' => 'example_user',
+        ]));
+
+        self::assertSame(201, $response->status);
+        self::assertSame('db:add', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=example.com', $this->privileged->lastArguments());
+        self::assertStringContainsString('--name=example_db', $this->privileged->lastArguments());
+        self::assertStringContainsString('--user=example_user', $this->privileged->lastArguments());
+        self::assertStringContainsString('--password-stdin', $this->privileged->lastArguments());
+        self::assertNotSame('', (string) $this->privileged->last()['input']);
+        self::assertStringContainsString('Database credentials', $response->body);
+    }
+
+    public function testDroppingADatabaseFromTheSitePageRunsDbDelete(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/databases-delete', $this->form([
+            'database' => 'example_db',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('db:delete', $this->privileged->last()['command']);
+        self::assertStringContainsString('--name=example_db', $this->privileged->lastArguments());
+        self::assertStringContainsString('--force', $this->privileged->lastArguments());
+    }
+
+    public function testAddingACronJobFromTheSitePageRunsCronAdd(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/crons', $this->form([
+            'schedule' => '0 4 * * *',
+            'command' => '/usr/bin/php cron.php',
+            'description' => 'nightly',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('cron:add', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=example.com', $this->privileged->lastArguments());
+        self::assertStringContainsString('--schedule=0 4 * * *', $this->privileged->lastArguments());
+        self::assertStringContainsString('--command=/usr/bin/php cron.php', $this->privileged->lastArguments());
+    }
+
+    public function testDeletingACronJobFromTheSitePageRunsCronDelete(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/crons-delete', $this->form([
+            'cron_id' => '7',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('cron:delete', $this->privileged->last()['command']);
+        self::assertStringContainsString('--id=7', $this->privileged->lastArguments());
+        self::assertStringContainsString('--force', $this->privileged->lastArguments());
+    }
+
+    public function testUpdatingANonPhpSiteRunsSiteUpdateApp(): void
+    {
+        $this->signIn();
+        $this->catalog->put(new SiteSummary(
+            domain: 'static.example.com',
+            siteUser: 'static-user',
+            siteType: 'static',
+            phpVersion: null,
+            rootDirectory: 'public',
+            phpFpmPort: null,
+        ));
+
+        $response = $this->controller()->handle('POST', '/sites/static.example.com/update-app', $this->form([
+            'root_directory' => 'web',
+            'http3' => '1',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('site:update:app', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=static.example.com', $this->privileged->lastArguments());
+        self::assertStringContainsString('--root-directory=web', $this->privileged->lastArguments());
+    }
+
+    public function testTheRawVhostEditorIsAdminOnly(): void
+    {
+        $this->signIn('site-manager');
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('GET', '/sites/example.com/vhost');
+
+        self::assertSame(403, $response->status);
+        self::assertStringContainsString('administrator', $response->body);
+    }
+
+    public function testSavingAVhostSendsTheFileOnStdin(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+        $vhost = "server {\n    server_name example.com;\n}\n";
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/vhost', $this->form([
+            'vhost' => $vhost,
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('site:vhost:save', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=example.com', $this->privileged->lastArguments());
+        self::assertSame($vhost, $this->privileged->last()['input']);
+    }
+
+    public function testRequestingACertificateFromTheSitePageRunsTheSslCommand(): void
+    {
+        $this->signIn();
+        $this->catalog->create('example.com', 'example-com');
+
+        $response = $this->controller()->handle('POST', '/sites/example.com/ssl', $this->form([
+            'email' => 'admin@example.com',
+        ]));
+
+        self::assertSame(303, $response->status);
+        self::assertSame('site:ssl:install', $this->privileged->last()['command']);
+        self::assertStringContainsString('--domain=example.com', $this->privileged->lastArguments());
+        self::assertStringContainsString('--email=admin@example.com', $this->privileged->lastArguments());
+    }
+
     private function signIn(string $role = 'admin'): void
     {
         $user = $this->users->create(

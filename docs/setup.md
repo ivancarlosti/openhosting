@@ -35,12 +35,18 @@ The installer is idempotent: every stage writes a marker into
 | `--verbose` | Log each executed command |
 | `--no-swap` | Do not create `/swapfile` |
 | `--panel-port=PORT` | Panel HTTPS port (default 8443) |
+| `--panel-db=sqlite\|mariadb` | Panel metadata store. `sqlite` is the default (CloudPanel-style); site databases stay on MariaDB either way |
 | `--nginx=auto\|distro\|nginx.org` | Which nginx build to use. `auto` detects `--with-http_v3_module` |
 | `--valkey=auto\|distro\|source` | Install Valkey from the distribution or build it from source |
 
 `DB_ENGINE` must match `^MARIADB_12\.` — `MYSQL_*`, `MARIADB_10.*` and
 `MARIADB_11.*` terminate the installer with an explicit message. There is no
 fallback engine.
+
+`PANEL_DB_ENGINE` controls only the panel's own metadata. `sqlite` (the default
+for new installations) writes `/opt/openhosting/shared/panel.sqlite` and needs
+`php8.5-sqlite3`; the installer adds it. `mariadb` keeps the historical panel
+database in MariaDB. Hosted site databases are always MariaDB.
 
 ## What the installer does
 
@@ -49,8 +55,8 @@ fallback engine.
 2. Repositories: Sury PHP (`php8.2` … `php8.6`), MariaDB 12.3, and nginx.org
    mainline when the distribution nginx lacks HTTP/3.
 3. Packages: base tooling, MariaDB 12.3, Valkey, nginx, PHP 8.2–8.6 (CLI, FPM,
-   common extensions), Node.js via nvm, Python 3, rclone, UFW, fail2ban with
-   `python3-systemd` (journald backend), chrony.
+   common extensions including `sqlite3`), Node.js via nvm, Python 3, rclone,
+   UFW, fail2ban with `python3-systemd` (journald backend), chrony.
 4. Panel user `openhosting`, release directory `/opt/openhosting`, secrets in
    `/etc/openhosting/secrets` (0600), self-signed certificate in
    `/etc/openhosting/ssl`.
@@ -59,6 +65,14 @@ fallback engine.
    nginx.org mainline — detected, never assumed), nginx vhost on the panel
    port, HTTP/3 catch-all server, sudoers allowlist, UFW rules (including
    `443/udp`), the fail2ban `sshd` jail in `/etc/fail2ban/jail.local`, cron jobs.
+   Two PHP-FPM changes are applied on every install and update:
+   `process_control_timeout = 10s` (a reload then lets in-flight requests finish
+   instead of answering 502), and
+   `/etc/systemd/system/php8.5-fpm.service.d/openhosting.conf` with
+   `ProtectSystem=no` for the panel service. Sury's `ProtectSystem=full` mounts
+   `/etc` read-only in the FPM mount namespace, so `sudo ohctl` inherited it and
+   `useradd`/nginx/php-fpm writes failed with `EROFS` (`useradd: cannot lock
+   /etc/passwd`) even though the panel is allowed to run them.
    nginx is enabled and started through `reload_or_start` (never left to the
    package auto-start), then reloaded once the panel vhost exists, so a host
    where services are not started by `apt` still ends up serving.
@@ -153,6 +167,9 @@ This is safe to run repeatedly. It adds a new release under
 | `Panel returned HTTP 502` | nginx answered, PHP-FPM did not: the pool socket is either missing or owned by the wrong account. `ls -l /run/php/openhosting.sock` and `ps -o user= -C nginx \| sort -u` must name the same user (`nginx` for nginx.org mainline, `www-data` for the distribution package). A mismatch means `listen.owner`/`listen.group` in `/etc/php/8.5/fpm/pool.d/openhosting.conf` are stale — re-run `sudo bash install.sh --update` (it derives them from `/etc/nginx/nginx.conf`), then `systemctl restart php8.5-fpm`. Also check `journalctl -u php8.5-fpm -n 100` and `/var/log/openhosting/panel-error.log`. To repair by hand: `sudo sed -i 's/^listen.owner = .*/listen.owner = nginx/; s/^listen.group = .*/listen.group = nginx/' /etc/php/8.5/fpm/pool.d/openhosting.conf && sudo systemctl restart php8.5-fpm`, then `sudo -u nginx test -w /run/php/openhosting.sock && echo ok` |
 | Installer stops at `nginx.service is not active, cannot reload` | The unit was installed but never started (suppressed package auto-start, or a service an operator had stopped), and `systemctl reload` refuses to reload a stopped unit. The installer now uses `enable --now` plus start-or-reload and prints the journal tail on failure; on an older copy run `sudo systemctl start nginx` and `sudo bash install.sh --update` |
 | `nginx -t` fails after a site change | Check `/var/log/openhosting/panel-error.log`; the panel rolls the vhost back automatically |
+| Panel site creation fails with `useradd: cannot lock /etc/passwd` | The panel FPM service is sandboxed with `ProtectSystem=full` (Sury unit), so `/etc` is read-only in the namespace inherited by `sudo ohctl`. Re-run `sudo bash install.sh --update`: it writes `/etc/systemd/system/php8.5-fpm.service.d/openhosting.conf` with `ProtectSystem=no`. Check with `systemctl show php8.5-fpm -p ProtectSystem` |
+| A live request answers 502 while a PHP pool is added/changed | PHP-FPM's `process_control_timeout` is 0, so a reload kills in-flight requests. Re-run the installer; it sets `process_control_timeout = 10s` in every `/etc/php/<version>/fpm/php-fpm.conf` |
+| `site:update:php --php=8.5` fails with `unable to bind listening socket ... Address already in use` | The old PHP-FPM master still owns the old port. Updates on this release allocate a new loopback port and remove the old pool after the new vhost is served; re-run `sudo bash install.sh --update` |
 | HTTP/3 not negotiated | `nginx -V 2>&1 \| grep http_v3`; browsers only use HTTP/3 with a CA-signed certificate |
 | Installer aborts on port 443 | `ss -ltnp 'sport = :443'` |
 | MariaDB will not start | `journalctl -u mariadb -n 100`; the installer refuses MySQL on purpose |

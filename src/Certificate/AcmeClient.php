@@ -51,8 +51,12 @@ final class AcmeClient
     /**
      * Request (or renew) a certificate. Renewal is idempotent: certbot keeps an
      * existing, still valid certificate unless --force-renewal is passed.
+     *
+     * `$deployHook` is the command certbot runs after issuance/renewal. The
+     * dashboard uses its own panel command; a site passes
+     * `site:ssl:sync-certificate`, so renewal re-installs the right lineage.
      */
-    public function issue(string $domain, ?string $email = null): CommandResult
+    public function issue(string $domain, ?string $email = null, ?string $deployHook = null): CommandResult
     {
         $domain = DomainValidator::assertDomain($domain);
 
@@ -63,7 +67,7 @@ final class AcmeClient
             '--cert-name', $domain,
             '--non-interactive',
             '--agree-tos',
-            '--deploy-hook', $this->deployHook($domain),
+            '--deploy-hook', $deployHook ?? $this->deployHook($domain),
         ];
 
         if ($email === null || $email === '') {

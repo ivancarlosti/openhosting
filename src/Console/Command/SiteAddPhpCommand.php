@@ -77,7 +77,7 @@ final class SiteAddPhpCommand extends Command
                 },
             );
 
-            $this->persist($repository, $status, $rootDirectory, $http3, $io);
+            $this->persist($repository, $status, $rootDirectory, $status->http3, $io);
             $this->report($io, $status, $password !== null || $sshKeys !== []);
 
             return Command::SUCCESS;
@@ -95,6 +95,12 @@ final class SiteAddPhpCommand extends Command
         bool $http3,
         SymfonyStyle $io,
     ): void {
+        if ($status->phpVersion === null || $status->phpFpmPort === null) {
+            $io->warning('The site was provisioned but the PHP pool details are missing; the row was not stored.');
+
+            return;
+        }
+
         if ($repository === null) {
             $io->warning(sprintf(
                 'The panel database is not reachable, so the site row for %s was not stored: the site works, but the panel UI does not list it yet. Fix database access and re-run.',

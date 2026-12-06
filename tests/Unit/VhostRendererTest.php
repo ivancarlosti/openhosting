@@ -91,6 +91,49 @@ final class VhostRendererTest extends TestCase
         self::assertStringContainsString('"phpVersion":"8.6"', $vhost);
     }
 
+    public function testRendersAStaticVhostWithoutPhp(): void
+    {
+        $vhost = $this->renderer->renderStaticSite([
+            'domain' => 'static.example.com',
+            'siteUser' => 'static-example-com',
+            'root' => '/home/static-example-com/htdocs/static.example.com/public',
+        ]);
+
+        self::assertStringContainsString('try_files $uri $uri/ =404;', $vhost);
+        self::assertStringNotContainsString('fastcgi_pass', $vhost);
+        self::assertStringContainsString('location ^~ /.well-known/acme-challenge/', $vhost);
+        self::assertStringContainsString('http3 on;', $vhost);
+    }
+
+    public function testRendersAProxyVhostWithWebsocketHeaders(): void
+    {
+        $vhost = $this->renderer->renderProxySite([
+            'domain' => 'app.example.com',
+            'siteUser' => 'app-example-com',
+            'root' => '/home/app-example-com/htdocs/app.example.com/public',
+            'appPort' => 3000,
+            'siteType' => 'nodejs',
+        ]);
+
+        self::assertStringContainsString('proxy_pass http://127.0.0.1:3000;', $vhost);
+        self::assertStringContainsString('proxy_set_header Upgrade $http_upgrade;', $vhost);
+        self::assertStringContainsString('proxy_set_header Connection $connection_upgrade;', $vhost);
+        self::assertStringContainsString('location ^~ /.well-known/acme-challenge/', $vhost);
+        self::assertStringContainsString('"siteType":"nodejs"', $vhost);
+    }
+
+    public function testAProxyVhostRequiresAnUpstream(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('proxy target');
+
+        $this->renderer->renderProxySite([
+            'domain' => 'app.example.com',
+            'siteUser' => 'app-example-com',
+            'root' => '/tmp',
+        ]);
+    }
+
     public function testRejectsUnknownTemplates(): void
     {
         $this->expectException(RuntimeException::class);
