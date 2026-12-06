@@ -7,7 +7,8 @@ docker
 .gitignore
 vendor
 node_modules
-tests
+# tests/ is deliberately included: the image runs `composer check`, and CI
+# builds this image to execute the PHPUnit suite inside it.
 *.log
 .phpunit.cache
 .phpunit.result.cache

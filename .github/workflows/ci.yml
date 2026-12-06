@@ -55,8 +55,12 @@ jobs:
           fi
           curl -fsSL "https://codeload.github.com/${repo}/tar.gz/${ref}" |
             tar -xz --strip-components=1
+      # actionlint refuses to run outside a Git work tree, and the download
+      # above brings no .git, so give it an empty repository to detect.
       - name: Lint workflows
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
+        run: |
+          git init -q .
+          docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest -color
 
   bats:
     name: bats (installer)
@@ -101,5 +105,8 @@ jobs:
             tar -xz --strip-components=1
       - name: Build test image
         run: docker build -t openhosting/app:ci .
+      # Run inside the image rather than over a bind mount: mounting the source
+      # tree on /app would hide the vendor/ that the image installed at build
+      # time, and composer would then fail with exit code 127.
       - name: composer check
-        run: docker run --rm -v "$PWD:/app" openhosting/app:ci composer check
+        run: docker run --rm openhosting/app:ci composer check
