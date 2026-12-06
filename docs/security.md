@@ -67,14 +67,37 @@ only to `~/.ssh/authorized_keys` (0600, owned by the site user).
 
 ## Authentication
 
-- Passwords hashed with argon2id (`PASSWORD_ARGON2ID`).
-- TOTP 2FA implemented locally (RFC 6238, SHA-1, 6 digits, 30-second step) and
-  unit tested against the RFC test vectors.
-- Login rate limiting per account and per IP, backed by Valkey.
-- Account lockout after repeated failures (`users.locked_until`).
-- Sessions stored in MariaDB, rotated on privilege change, `HttpOnly`,
-  `Secure`, `SameSite=Lax`.
-- Every state-changing request requires a CSRF token.
+- Passwords hashed with argon2id (`PASSWORD_ARGON2ID`, bcrypt when the PHP build
+  has no argon2). A legacy bcrypt hash keeps working and is rehashed to argon2id
+  on the next successful sign-in.
+- Password policy: at least 12 characters, letters mixed with digits or symbols,
+  never equal to the username or e-mail address (`PasswordPolicy`).
+- Account lockout after 5 failed attempts for 15 minutes, stored in
+  `users.failed_login_attempts` / `users.locked_until`, so it survives restarts
+  and cannot be reset from the login form (`ohctl user:create` is the recovery
+  path). Every failure and lockout is written to `events`.
+- A failed sign-in answers the same thing for "no such user", "wrong password"
+  and "disabled account", and `/login` costs the same CPU either way (verification
+  against a throw-away hash), so the form cannot be used to enumerate accounts.
+- Sessions stored in the MariaDB `sessions` table (`SessionStore` as a
+  `SessionHandlerInterface`), with `user_id`, `ip_address` and `user_agent`
+  captured for future "signed in from" screens. PHP's strict mode is on and the
+  handler implements `SessionUpdateTimestampHandlerInterface` (`validateId`), so
+  an unknown id is refused instead of adopted (no session fixation).
+- The id is regenerated at sign-in and every 30 minutes afterwards; 2 hours of
+  idleness or 12 hours since sign-in end the session, whichever comes first.
+- Cookies: `OHPANELID`, `HttpOnly`, `Secure`, `SameSite=Lax`, `path=/`, no
+  `Domain`, no `lifetime` (a browser-session cookie).
+- Every state-changing request (`POST /login`, `/setup`, `/logout`) requires the
+  session's CSRF token (`Csrf`, `hash_equals`), and the panel sends
+  `Content-Security-Policy: default-src 'none'; style-src 'self'; …` with
+  `X-Frame-Options: DENY` and `Cache-Control: no-store`.
+- Per-IP throttling is the fail2ban dashboard jail (`POST` + `401/403/429`), not
+  Valkey: see `plans/2026-12-05-fail2ban-jails-and-panel-endpoint.md`. A
+  Valkey-backed limiter is deferred until a Redis client is a real dependency.
+- TOTP 2FA is **not** implemented yet. The schema already carries
+  `users.totp_secret` / `totp_enabled`, and `docs/authentication.md` records what
+  is missing.
 
 ## Secrets
 

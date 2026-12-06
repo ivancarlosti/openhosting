@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex, nofollow">
+    <title>{{ title }} &middot; OpenHosting</title>
+    <link rel="stylesheet" href="/assets/panel.css">
+</head>
+<body>
+<header class="topbar">
+    <a class="brand" href="/">OpenHosting</a>
+    <span class="badge">v{{ status.version }}</span>
+    {% if user is not null %}
+        <form class="session" method="post" action="/logout">
+            <input type="hidden" name="_token" value="{{ csrf }}">
+            <span class="who">{{ user.username }} &middot; {{ user.role }}</span>
+            <button class="ghost" type="submit">Sign out</button>
+        </form>
+    {% endif %}
+</header>
+
+<main class="shell">
+    {% if flash is not null %}
+        <p class="flash flash-{{ flash.type }}">{{ flash.message }}</p>
+    {% endif %}
+
+    {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+    <span>{{ status.hostname }}</span>
+    <span>PHP {{ status.php_version }}</span>
+    <span>{{ status.panel_domain ?? 'port ' ~ status.panel_port }}</span>
+</footer>
+</body>
+</html>

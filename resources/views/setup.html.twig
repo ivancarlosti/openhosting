@@ -1,0 +1,46 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <div class="authcard">
+        <h1>Create the first account</h1>
+        <p class="lede">
+            This page exists until the panel has one account. It disappears
+            (404) as soon as the administrator is created.
+        </p>
+
+        {% if errors is not empty %}
+            <ul class="flash flash-error">
+                {% for problem in errors %}
+                    <li>{{ problem }}</li>
+                {% endfor %}
+            </ul>
+        {% endif %}
+
+        <form method="post" action="/setup" autocomplete="on">
+            <input type="hidden" name="_token" value="{{ csrf }}">
+
+            <label for="username">Username</label>
+            <input id="username" name="username" type="text" autocomplete="username"
+                   value="{{ username }}" required autofocus>
+
+            <label for="email">E-mail</label>
+            <input id="email" name="email" type="email" autocomplete="email"
+                   value="{{ email }}" required>
+
+            <label for="password">Password</label>
+            <input id="password" name="password" type="password"
+                   autocomplete="new-password" required>
+
+            <label for="password_confirmation">Repeat the password</label>
+            <input id="password_confirmation" name="password_confirmation" type="password"
+                   autocomplete="new-password" required>
+
+            <button type="submit">Create account</button>
+        </form>
+
+        <p class="hint">
+            At least 12 characters, mixing letters with digits or symbols.
+            TOTP and password recovery are not part of this release.
+        </p>
+    </div>
+{% endblock %}

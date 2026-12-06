@@ -49,9 +49,10 @@ server {
 
     client_max_body_size 512m;
 
-    add_header X-Frame-Options SAMEORIGIN always;
+    add_header X-Frame-Options DENY always;
     add_header X-Content-Type-Options nosniff always;
-    add_header Referrer-Policy strict-origin-when-cross-origin always;
+    add_header Referrer-Policy same-origin always;
+    add_header Content-Security-Policy "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" always;
 
     location / {
         try_files $uri $uri/ /index.php?$query_string;

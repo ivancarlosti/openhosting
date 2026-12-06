@@ -10,10 +10,11 @@ application never runs as root; every privileged action goes through `ohctl`.
 | nginx | Serves sites and the panel, terminates TLS, speaks HTTP/1.1, HTTP/2 and HTTP/3 |
 | PHP-FPM | One pool per site, running as that site's Linux user, plus one dedicated pool for the panel |
 | MariaDB 12.3 | Panel database and per-site databases |
-| Valkey | Sessions, cache, queues and rate limiting (RESP compatible, no Redis packages) |
+| Valkey | Cache, queues and rate limiting (RESP compatible, no Redis packages) |
 | rclone | The only backup transport |
 | `ohctl` | Root CLI, the only privileged entry point (sudo allowlisted) |
-| panel | Server-rendered Twig UI, runs as the unprivileged `openhosting` user |
+| panel | Server-rendered Twig UI in `public/index.php` + `src/Panel`, runs as the unprivileged `openhosting` user |
+| `src/Auth` | Sign-in, lockout, DB sessions and CSRF for the panel |
 | fail2ban + UFW | Host hardening |
 
 ## Directory layout
@@ -107,6 +108,32 @@ created by hand has no row, so the database alone cannot prove a port is free.
 4. The panel itself listens on its own port and proxies PHP to
    `/run/php/openhosting.sock`, owned by the account nginx workers run as and
    serving the pool as `openhosting`.
+5. Every panel URL that is not a file falls back to `public/index.php`
+   (`try_files $uri $uri/ /index.php?$query_string`), which boots Twig and
+   `OpenHosting\Panel\FrontController`. A release without that file makes nginx
+   hand PHP-FPM a `SCRIPT_FILENAME` that does not exist: the pool logs
+   `Primary script unknown` and the browser gets a 404. `deploy_panel` therefore
+   refuses to deploy such a release, and `verify_installation` checks the file
+   before it blames nginx.
+
+## Panel request flow
+
+| Route | Method | Behaviour |
+| --- | --- | --- |
+| `/` | `GET` | Dashboard when signed in, otherwise `302` to `/setup` (no account) or `/login` |
+| `/login` | `GET`, `POST` | Sign-in form; `401` on bad credentials, `429` while locked out, `303` to `/` on success |
+| `/logout` | `POST` | CSRF-checked; destroys the session and redirects to `/login` |
+| `/setup` | `GET`, `POST` | Creates the first administrator; `404` as soon as one account exists |
+| `/health` | `GET` | Public JSON: version, PHP, hostname, database reachability |
+| anything else | any | `404`, or `405` + `Allow` for an unsupported method on a known route |
+
+`public/index.php` is glue only: it requires `vendor/autoload.php`, builds the
+Twig environment (`resources/views`, cache in `var/cache/twig` when writable),
+opens MariaDB best-effort, starts the session, hands the request to the front
+controller and converts any `Throwable` into a `500` page plus one
+`panel-error.log` line. A panel that cannot reach MariaDB still answers: `/health`
+reports `"database":"unavailable"`, UI pages answer `503` with an explanation,
+and PHP falls back to file sessions so the error page stays usable.
 
 ## HTTP/3 ownership
 

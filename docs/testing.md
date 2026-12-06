@@ -16,7 +16,7 @@ Ports: MariaDB `13306`, Valkey `16379`.
 
 | Suite | Command | What it covers |
 | --- | --- | --- |
-| PHP unit | `composer test` | Domain validation, vhost rendering, site provisioning (user, pool, vhost), `.env` parsing, engine gate, migration runner |
+| PHP unit | `composer test` | Domain validation, vhost rendering, site provisioning (user, pool, vhost), `.env` parsing, engine gate, migration runner, panel routing, authentication, sessions |
 | Static analysis | `composer analyse` | PHPStan level 8 on `src/` |
 | Code style | `composer cs` | PHP-CS-Fixer, PSR-12 plus strict types |
 | Installer | `docker run --rm -v "$PWD:/mnt" -w /mnt bats/bats:latest tests/installer` | Installer library functions, HTTP/3 detection, vhost invariants |
@@ -24,6 +24,26 @@ Ports: MariaDB `13306`, Valkey `16379`.
 | Workflows | `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest` | actionlint |
 
 `composer check` runs style, analysis and unit tests in that order.
+
+## Panel and authentication tests
+
+The web side needs no browser and no MariaDB: the front controller takes a
+method, a URI and a `$_POST`-shaped array, and returns a `PanelResponse`.
+
+| Test | Covers |
+| --- | --- |
+| `FrontControllerTest` | `/` redirects to `/setup` (no account) or `/login`; the sign-in form renders with a CSRF token; a correct password stores the session and `303`s to `/`; a wrong one answers `401` with the generic message; a missing token answers `400`; five failures answer `429`; `/setup` creates the first admin, rejects weak or mismatched passwords (`422`) and `404`s afterwards; `/logout` needs the token and destroys the session; `/health` is public JSON; unknown paths `404`; `DELETE /` and `GET /logout` answer `405` + `Allow`; a `null` `AuthService` (database down) answers `503` while `/health` stays `200` |
+| `AuthServiceTest` | failure counter, `401`-equivalent result, five failures → 15-minute lock, correct password refused while locked, recovery after the lock, an expired lock starting a fresh window, unknown/disabled accounts, legacy bcrypt hash rehashed on sign-in, first-admin creation |
+| `SessionTest` | 2-hour idle and 12-hour absolute timeouts, the 30-minute id rotation, id regeneration at sign-in, flash messages, `expiresAt()` |
+| `SessionStoreTest` (SQLite) | insert then update without a duplicate key, `user_id`/`ip`/`user_agent` binding, `validateId`, `updateTimestamp`, garbage collection |
+| `UserRepositoryTest` (SQLite) | create/find by id, username and e-mail, UTC lock timestamps, reset on success, hash update, duplicate rejection |
+| `CsrfTest`, `PasswordPolicyTest`, `AccountValidatorTest`, `PanelStatusTest` | token comparison, password/username/role rules, the status object the views render |
+
+The SQLite tests skip themselves when `pdo_sqlite` is missing; CI has it. They
+exist because the repository deliberately avoids MySQL-only SQL - which is also
+why `docs/authentication.md` records the one thing SQLite cannot catch: MariaDB
+with `PDO::ATTR_EMULATE_PREPARES => false` rejects a named parameter used twice
+in one statement (`HY093`), so the login lookup uses two placeholders.
 
 ## Installer tests
 
@@ -98,6 +118,20 @@ Ports: MariaDB `13306`, Valkey `16379`.
   `install_nginx` enables nginx and starts it through `reload_or_start` instead
   of trusting apt's package auto-start
 - `--panel-port`, `--dry-run`, `--no-swap` and friends are parsed correctly
+- the panel vhost and `resources/vhosts/panel/domain.tpl` both carry the CSP,
+  the `fastcgi_param HTTP_PROXY ""` guard and the `favicon.ico` location
+- `assert_release_has_front_controller` refuses a release without
+  `public/index.php` and warns when the stylesheet is missing;
+  `assert_panel_front_controller` accepts the checked-in front controller
+- `deploy_panel` calls `write_ohctl_wrapper` instead of copying `bin/ohctl`, and
+  the generated shim `exec`s `/opt/openhosting/current/bin/<name>` with
+  `php${OH_PHP_CLI}`; `bin/ohctl` falls back to
+  `/opt/openhosting/current/vendor/autoload.php`
+- the progress bar maths (`progress_percent`, `progress_split`, `progress_bar`)
+  is pure and tested, the bar renders ASCII only when stderr is not a terminal,
+  `progress_glyphs` picks `█/░` only in a UTF-8 locale, `step` never counts past
+  the declared total, and the declared totals match the number of `step` calls
+  in `install.sh`
 
 ## Site provisioning tests
 
@@ -156,6 +190,49 @@ docker run --rm nginx:mainline nginx -V 2>&1 | grep http_v3
 `composer check`. `codeql.yml` analyses the workflows and any shipped
 JavaScript (CodeQL has no PHP support). `dependabot.yml` keeps Composer,
 GitHub Actions and the Docker base image current.
+
+## Panel smoke test without a VM
+
+The whole sign-in flow can be driven against a real MariaDB and `php -S`, without
+nginx and without root:
+
+```bash
+docker network create ohsmoke
+docker run -d --name ohdb --network ohsmoke \
+  -e MARIADB_ROOT_PASSWORD=rootpw -e MARIADB_DATABASE=openhosting \
+  -e MARIADB_USER=openhosting -e MARIADB_PASSWORD=panelpw mariadb:12.3
+
+cat >/tmp/ohsmoke.env <<'EOF'
+APP_ENV=production
+APP_KEY=smoke
+DB_ENGINE=MARIADB_12.3
+DB_HOST=ohdb
+DB_PORT=3306
+DB_DATABASE=openhosting
+DB_USERNAME=openhosting
+DB_PASSWORD=panelpw
+OPENHOSTING_PANEL_PORT=8099
+EOF
+
+docker run --rm --network ohsmoke -v "$PWD:/app" -v /tmp/ohsmoke.env:/tmp/ohsmoke.env \
+  -e OH_ENV_FILE=/tmp/ohsmoke.env -w /app openhosting/app:ci \
+  php bin/ohctl db:migrate --force
+
+docker run -d --name ohsmoke-app --network ohsmoke -p 8099:8099 \
+  -v "$PWD:/app" -v /tmp/ohsmoke.env:/tmp/ohsmoke.env \
+  -e OH_ENV_FILE=/tmp/ohsmoke.env -w /app openhosting/app:ci \
+  php -S 0.0.0.0:8099 -t public
+
+curl -s http://127.0.0.1:8099/health          # {"status":"ok",…,"database":"ok"}
+curl -si http://127.0.0.1:8099/ | head -n1    # 302 -> /setup
+curl -si http://127.0.0.1:8099/setup | grep -i set-cookie   # Secure; HttpOnly; SameSite=Lax
+```
+
+`curl -b "OHPANELID=<sid>"` is needed for the follow-up requests: the cookie is
+`Secure`, so curl's cookie jar will not send it back over plain HTTP. The flow to
+walk is `POST /setup` → `303 /` → `GET /` (`Signed in as admin`) → `POST /logout`
+→ `302 /login`, then five wrong passwords for the `429` lockout. This is the test
+that caught the `HY093` parameter-reuse bug that SQLite hides.
 
 ## Manual smoke tests on a VM
 

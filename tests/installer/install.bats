@@ -774,6 +774,9 @@ teardown() {
   nginx_has_http3() { return 0; }
   nginx_version() { printf '1.29.0\n'; }
   assert_time_sync() { :; }
+  assert_panel_front_controller() { :; }
+  assert_panel_health() { printf 'OK: health\n'; }
+  assert_panel_login_form() { printf 'OK: login\n'; }
   ok() { printf 'OK: %s\n' "$*"; }
   panel_http_code() {
     count=0
@@ -798,6 +801,7 @@ teardown() {
   sleep() { :; }
   panel_http_code() { printf '000\n'; }
   describe_panel_endpoint() { printf 'DIAGNOSTICS\n'; }
+  assert_panel_front_controller() { :; }
   run verify_installation
   [ "$status" -ne 0 ]
   [[ "$output" == *"DIAGNOSTICS"* ]]
@@ -858,11 +862,160 @@ teardown() {
   assert_time_sync() { :; }
   panel_http_code() { printf '502\n'; }
   describe_panel_socket() { printf 'SOCKET DIAGNOSTICS\n'; }
+  assert_panel_front_controller() { :; }
+  assert_panel_health() { printf 'OK: health\n'; }
+  assert_panel_login_form() { printf 'OK: login\n'; }
   warn() { printf 'WARN: %s\n' "$*"; }
   run verify_installation
   # A gateway error is loud and explained, but not fatal: the panel is up.
   [ "$status" -eq 0 ]
   [[ "$output" == *"SOCKET DIAGNOSTICS"* ]]
   [[ "$output" == *"HTTP 502"* ]]
+}
+
+@test "the panel vhost ships a CSP, the httpoxy guard and a favicon location" {
+  vhost="$(declare -f write_panel_vhost)"
+  grep -q "Content-Security-Policy" <<<"$vhost"
+  grep -q "default-src 'none'" <<<"$vhost"
+  grep -q 'fastcgi_param HTTP_PROXY ""' <<<"$vhost"
+  grep -q 'location = /favicon.ico' <<<"$vhost"
+  grep -q "X-Frame-Options DENY" <<<"$vhost"
+}
+
+@test "the panel domain template matches the installer vhost" {
+  template="${BATS_TEST_DIRNAME}/../../resources/vhosts/panel/domain.tpl"
+  grep -q "Content-Security-Policy" "$template"
+  grep -q 'fastcgi_param HTTP_PROXY ""' "$template"
+  grep -q 'location = /favicon.ico' "$template"
+}
+
+@test "assert_release_has_front_controller rejects a release without public/index.php" {
+  release="${BATS_TEST_TMPDIR}/release"
+  mkdir -p "$release"
+  run assert_release_has_front_controller "$release"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Primary script unknown"* ]]
+
+  mkdir -p "${release}/public/assets"
+  printf '%s\n' '<?php' >"${release}/public/index.php"
+  printf '%s\n' 'body {}' >"${release}/public/assets/panel.css"
+  run assert_release_has_front_controller "$release"
+  [ "$status" -eq 0 ]
+}
+
+@test "assert_release_has_front_controller warns when the stylesheet is missing" {
+  release="${BATS_TEST_TMPDIR}/release"
+  mkdir -p "${release}/public"
+  printf '%s\n' '<?php' >"${release}/public/index.php"
+  warn() { printf 'WARN: %s\n' "$*"; }
+  run assert_release_has_front_controller "$release"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"panel.css"* ]]
+}
+
+@test "assert_panel_front_controller accepts the checked-in front controller" {
+  OH_APP_DIR="${BATS_TEST_TMPDIR}/opt/openhosting"
+  mkdir -p "$OH_APP_DIR"
+  ln -sfn "${BATS_TEST_DIRNAME}/../.." "${OH_APP_DIR}/current"
+  run assert_panel_front_controller
+  [ "$status" -eq 0 ]
+}
+
+@test "write_ohctl_wrapper writes a shim into the current release" {
+  OH_BIN="${BATS_TEST_TMPDIR}/bin"
+  OH_APP_DIR="${BATS_TEST_TMPDIR}/opt/openhosting"
+  OH_PHP_CLI=8.5
+  mkdir -p "$OH_BIN"
+  write_ohctl_wrapper ohctl
+  [ -x "${OH_BIN}/ohctl" ]
+  first_line="$(head -n 1 "${OH_BIN}/ohctl")"
+  [ "$first_line" = '#!/bin/sh' ]
+  grep -q 'php8.5' "${OH_BIN}/ohctl"
+  grep -q "${OH_APP_DIR}/current/bin/ohctl" "${OH_BIN}/ohctl"
+  grep -q '"\$@"' "${OH_BIN}/ohctl"
+}
+
+@test "deploy_panel installs a wrapper instead of copying ohctl" {
+  body="$(declare -f deploy_panel)"
+  grep -q 'write_ohctl_wrapper ohctl' <<<"$body"
+  grep -q 'write_ohctl_wrapper ohsite' <<<"$body"
+  ! grep -q 'install -m 0755 "$release_dir/bin/ohctl"' <<<"$body"
+  grep -q 'assert_release_has_front_controller "$release_dir"' <<<"$body"
+}
+
+@test "bin/ohctl falls back to the installed release autoloader" {
+  grep -q '/opt/openhosting/current/vendor/autoload.php' "${BATS_TEST_DIRNAME}/../../bin/ohctl"
+}
+
+@test "progress_percent clamps at both ends" {
+  [ "$(progress_percent 0 13)" = "0" ]
+  [ "$(progress_percent 1 13)" = "7" ]
+  [ "$(progress_percent 13 13)" = "100" ]
+  [ "$(progress_percent 99 13)" = "100" ]
+  # A zero total must not divide by zero.
+  [ "$(progress_percent 5 0)" = "0" ]
+}
+
+@test "progress_split fills proportional cells and never shows zero after work started" {
+  [ "$(progress_split 0 13 28)" = "0 28" ]
+  [ "$(progress_split 1 13 28)" = "2 26" ]
+  [ "$(progress_split 7 13 28)" = "15 13" ]
+  [ "$(progress_split 13 13 28)" = "28 0" ]
+  # One step of a thousand is still visible.
+  [ "$(progress_split 1 1000 28)" = "1 27" ]
+  [ "$(progress_split 2 0 28)" = "0 28" ]
+}
+
+@test "progress_bar renders plain ASCII and no escape sequences" {
+  [ "$(progress_bar 2 4 8 '#' '-')" = "####----" ]
+  [ "$(progress_bar 0 4 8 '#' '-')" = "--------" ]
+  bar="$(progress_bar 4 4 8 '#' '-')"
+  [ "$bar" = "########" ]
+  [[ "$bar" != *$'\033'* ]]
+}
+
+@test "progress_glyphs picks UTF-8 blocks only in a UTF-8 locale" {
+  LC_ALL=C
+  [ "$(progress_glyphs)" = "# -" ]
+  LC_ALL=C.UTF-8
+  [ "$(progress_glyphs)" = "█ ░" ]
+}
+
+@test "the progress bar stays silent when stderr is not a terminal but still counts" {
+  output_file="${BATS_TEST_TMPDIR}/progress"
+  progress_begin 13 >"$output_file" 2>&1
+  [ "$OH_PROGRESS_ENABLED" = "0" ]
+  [ ! -s "$output_file" ]
+  # The counters run regardless: only the drawing is suppressed.
+  progress_advance "Preflight checks"
+  [ "$OH_PROGRESS_DONE" = "1" ]
+}
+
+@test "each step advances the progress counter up to the total" {
+  OH_PROGRESS_TOTAL=2
+  OH_PROGRESS_DONE=0
+  step "one" 2>/dev/null
+  [ "$OH_PROGRESS_DONE" = "1" ]
+  step "two" 2>/dev/null
+  [ "$OH_PROGRESS_DONE" = "2" ]
+  # Never past the end, whatever the installer does.
+  step "three" 2>/dev/null
+  [ "$OH_PROGRESS_DONE" = "2" ]
+}
+
+@test "the advertised step totals match the steps the installer runs" {
+  steps="$(grep -c '^  step "' "${BATS_TEST_DIRNAME}/../../install.sh")"
+  # run_install owns one step of its own; run_update reuses the rest.
+  [ "$OH_PROGRESS_STEPS_INSTALL" = "$steps" ]
+  [ "$OH_PROGRESS_STEPS_UPDATE" = "$((steps - 1))" ]
+}
+
+@test "the installer finishes the bar before the summary and aborts it on failure" {
+  main_body="$(declare -f main)"
+  grep -q 'progress_begin "$OH_PROGRESS_STEPS_INSTALL"' <<<"$main_body"
+  grep -q 'progress_begin "$OH_PROGRESS_STEPS_UPDATE"' <<<"$main_body"
+  grep -q 'progress_finish' <<<"$main_body"
+  trap_body="$(declare -f trap_handler)"
+  grep -q 'progress_abort' <<<"$trap_body"
 }
 

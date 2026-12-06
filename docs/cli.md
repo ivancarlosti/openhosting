@@ -157,6 +157,30 @@ certbot deploy-hook target (`--domain=` required). Installs the renewed
 certificate, re-renders the vhost and reloads nginx. Idempotent, so running it by
 hand is harmless.
 
+### `user:create`
+
+Creates a panel account. The password comes from stdin (or a hidden prompt) and
+is never an option, because argv is world-readable in `/proc`.
+
+```bash
+# Scripted install
+printf '%s' "$OH_ADMIN_PASSWORD" | sudo ohctl user:create \
+  --username=admin --email=you@example.com
+
+# A second administrator
+printf '%s' "$OH_ADMIN_PASSWORD" | sudo ohctl user:create \
+  --username=jane --email=jane@example.com --role=admin
+```
+
+Options: `--username=` (3-64 chars, `a-z 0-9 . _ -`), `--email=`, `--role=`
+(`admin` by default, or `site-manager`/`user`), `--env-file=PATH`.
+
+The account is validated by the same rules as the setup wizard
+(`AccountValidator`, `PasswordPolicy`) and created as `active`. This is also the
+recovery path when the only administrator locked itself out - the lockout lives
+in `users` and cannot be bypassed from the login form. See
+`docs/authentication.md`.
+
 ## Planned (phase 2 and later)
 
 Site lifecycle:
@@ -185,7 +209,6 @@ sudo ohctl backup:run      [--site=] [--scheduled]
 Users and instance:
 
 ```bash
-sudo ohctl user:add    --userName= --email= --password= --role=
 sudo ohctl user:delete --userName= [--force]
 sudo ohctl instance:status
 ```

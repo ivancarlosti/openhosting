@@ -5,9 +5,15 @@ declare(strict_types=1);
 
 use OpenHosting\Console\Application;
 
+// Order matters: the first entry covers both a checkout and the installed
+// release (/opt/openhosting/current/bin -> current/vendor), the second a
+// Composer-installed vendor/bin layout, the third a copy that ended up outside
+// the release tree - /usr/local/bin/ohctl used to be exactly that, which is why
+// it answered "dependencies are missing" on a healthy installation.
 $autoloaders = [
     __DIR__ . '/../vendor/autoload.php',
     __DIR__ . '/../../../autoload.php',
+    '/opt/openhosting/current/vendor/autoload.php',
 ];
 
 $loaded = false;

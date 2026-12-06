@@ -60,6 +60,131 @@ OPENHOSTING_REPO="${OPENHOSTING_REPO:-ivancarlosti/openhosting}"
 c_reset=$'\033[0m'; c_red=$'\033[31m'; c_green=$'\033[32m'
 c_yellow=$'\033[33m'; c_blue=$'\033[34m'; c_bold=$'\033[1m'
 
+# ---------------------------------------------------------------------------
+# Install progress bar
+#
+# One blue bar pinned to the last line of stderr: `step` advances it, and every
+# other message erases the line, prints itself above it and redraws the bar.
+# It is strictly stderr, so redirected output, CI and `bats` (pipes, not TTYs)
+# get the plain text they always got, and NO_COLOR/TERM=dumb opt out too.
+#
+# The two halves are split on purpose: progress_percent/progress_split/
+# progress_bar are pure functions (tested by tests/installer/install.bats),
+# progress_begin/advance/draw/finish/abort hold the state.
+# ---------------------------------------------------------------------------
+
+OH_PROGRESS_STEPS_INSTALL=13
+OH_PROGRESS_STEPS_UPDATE=12
+OH_PROGRESS_WIDTH=28
+OH_PROGRESS_TOTAL=0
+OH_PROGRESS_DONE=0
+OH_PROGRESS_LABEL=""
+OH_PROGRESS_ENABLED=0
+
+progress_supported() {
+  [[ -t 2 ]] || return 1
+  [[ "${TERM:-dumb}" != "dumb" ]] || return 1
+  [[ -z "${NO_COLOR:-}" ]] || return 1
+  return 0
+}
+
+progress_enabled() {
+  [[ "$OH_PROGRESS_ENABLED" == "1" ]]
+}
+
+# Filled percentage, clamped and rounded down so the number never overtakes the
+# bar. Pure: `progress_percent DONE TOTAL`.
+progress_percent() {
+  local done=${1:-0} total=${2:-0}
+  (( total > 0 )) || { printf '0\n'; return 0; }
+  (( done < 0 )) && done=0
+  (( done > total )) && done=$total
+  printf '%s\n' "$(( done * 100 / total ))"
+}
+
+# Filled and empty cell counts for `WIDTH` cells. A partial first cell is
+# rounded up, so step 1 of 13 is already visible instead of looking stuck at 0.
+progress_split() {
+  local done=${1:-0} total=${2:-0} width=${3:-28} filled
+  (( width > 0 )) || width=1
+  (( total > 0 )) || { printf '0 %s\n' "$width"; return 0; }
+  (( done < 0 )) && done=0
+  (( done > total )) && done=$total
+  filled=$(( done * width / total ))
+  (( done > 0 && filled == 0 )) && filled=1
+  (( filled > width )) && filled=$width
+  printf '%s %s\n' "$filled" "$(( width - filled ))"
+}
+
+repeat_char() {
+  local char="$1" count="$2" padding=""
+  (( count > 0 )) || { printf ''; return 0; }
+  printf -v padding '%*s' "$count" ''
+  printf '%s' "${padding// /$char}"
+}
+
+# `progress_bar DONE TOTAL WIDTH [FULL] [EMPTY]` -> the bar without colour.
+progress_bar() {
+  local done=${1:-0} total=${2:-0} width=${3:-28} full="${4:-#}" empty="${5:--}"
+  local filled blanks
+  read -r filled blanks <<<"$(progress_split "$done" "$total" "$width")"
+  printf '%s%s\n' "$(repeat_char "$full" "$filled")" "$(repeat_char "$empty" "$blanks")"
+}
+
+progress_glyphs() {
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *UTF-8*|*utf8*|*UTF8*) printf '%s %s\n' '█' '░' ;;
+    *) printf '%s %s\n' '#' '-' ;;
+  esac
+}
+
+progress_begin() {
+  OH_PROGRESS_TOTAL=${1:-0}
+  OH_PROGRESS_DONE=0
+  OH_PROGRESS_LABEL=${2:-}
+  OH_PROGRESS_ENABLED=0
+  progress_supported || return 0
+  OH_PROGRESS_ENABLED=1
+  progress_draw
+}
+
+progress_clear() {
+  progress_enabled || return 0
+  printf '\r\033[2K' >&2
+}
+
+progress_draw() {
+  progress_enabled || return 0
+  local bar percent full empty
+  read -r full empty <<<"$(progress_glyphs)"
+  bar="$(progress_bar "$OH_PROGRESS_DONE" "$OH_PROGRESS_TOTAL" "$OH_PROGRESS_WIDTH" "$full" "$empty")"
+  percent="$(progress_percent "$OH_PROGRESS_DONE" "$OH_PROGRESS_TOTAL")"
+  printf '\r\033[2K%s%s%s %3s%%  %s' "$c_blue" "$bar" "$c_reset" "$percent" "$OH_PROGRESS_LABEL" >&2
+}
+
+# Counters only: `step` prints its heading first and then redraws.
+progress_advance() {
+  OH_PROGRESS_LABEL=${1:-$OH_PROGRESS_LABEL}
+  (( OH_PROGRESS_DONE < OH_PROGRESS_TOTAL )) && OH_PROGRESS_DONE=$(( OH_PROGRESS_DONE + 1 ))
+  return 0
+}
+
+progress_finish() {
+  progress_enabled || return 0
+  OH_PROGRESS_DONE=$OH_PROGRESS_TOTAL
+  progress_draw
+  # Freeze the bar and start a new line for the summary.
+  OH_PROGRESS_ENABLED=0
+  printf '\n' >&2
+}
+
+# Leaves the partial bar behind: a failed install should show how far it got.
+progress_abort() {
+  progress_enabled || return 0
+  printf '\n' >&2
+  OH_PROGRESS_ENABLED=0
+}
+
 log() {
   local line
   line="$(date '+%Y-%m-%d %H:%M:%S') $*"
@@ -69,15 +194,22 @@ log() {
   printf '%s\n' "$line" >&2
 }
 
-info()  { printf '%s[info]%s  %s\n' "$c_blue"   "$c_reset" "$*" >&2; log "INFO  $*"; }
-ok()    { printf '%s[ ok ]%s  %s\n' "$c_green"  "$c_reset" "$*" >&2; log "OK    $*"; }
-warn()  { printf '%s[warn]%s  %s\n' "$c_yellow" "$c_reset" "$*" >&2; log "WARN  $*"; }
-error() { printf '%s[fail]%s  %s\n' "$c_red"    "$c_reset" "$*" >&2; log "ERROR $*"; }
+info()  { progress_clear; printf '%s[info]%s  %s\n' "$c_blue"   "$c_reset" "$*" >&2; log "INFO  $*"; progress_draw; }
+ok()    { progress_clear; printf '%s[ ok ]%s  %s\n' "$c_green"  "$c_reset" "$*" >&2; log "OK    $*"; progress_draw; }
+warn()  { progress_clear; printf '%s[warn]%s  %s\n' "$c_yellow" "$c_reset" "$*" >&2; log "WARN  $*"; progress_draw; }
+error() { progress_clear; printf '%s[fail]%s  %s\n' "$c_red"    "$c_reset" "$*" >&2; log "ERROR $*"; progress_draw; }
 die()   { error "$*"; exit 1; }
 
 step() {
-  printf '\n%s==> %s%s\n' "$c_bold" "$*" "$c_reset" >&2
+  progress_advance "$*"
+  progress_clear
+  if progress_enabled; then
+    printf '%s==> %s%s\n' "$c_bold" "$*" "$c_reset" >&2
+  else
+    printf '\n%s==> %s%s\n' "$c_bold" "$*" "$c_reset" >&2
+  fi
   log "STEP  $*"
+  progress_draw
 }
 
 is_dry_run() { [[ "$OH_DRY_RUN" == "1" ]]; }
@@ -990,6 +1122,37 @@ fetch_release() {
   rm -f "$archive"
 }
 
+# The released bin/ohctl resolves its autoloader relative to itself, so the copy
+# that used to land in /usr/local/bin looked for /usr/local/vendor/autoload.php
+# and answered "OpenHosting dependencies are missing" on every run. A wrapper
+# execs the script inside the current release with the panel PHP binary instead,
+# which also means --update takes effect without reinstalling anything.
+write_ohctl_wrapper() {
+  local name="$1" php_bin
+  php_bin="$(command -v "php${OH_PHP_CLI}" 2>/dev/null || true)"
+  php_bin="${php_bin:-/usr/bin/php${OH_PHP_CLI}}"
+  write_file "${OH_BIN}/${name}" 0755 <<EOF
+#!/bin/sh
+# Managed by OpenHosting; regenerated by install.sh --update.
+# Runs the ${name} shipped in the current release with PHP ${OH_PHP_CLI}.
+exec "${php_bin}" "${OH_APP_DIR}/current/bin/${name}" "\$@"
+EOF
+}
+
+# The panel vhost roots at releases/<ts>/public and falls back to /index.php.
+# Without the front controller nginx hands PHP-FPM a SCRIPT_FILENAME that does
+# not exist, the pool logs "Primary script unknown" and the browser gets a 404 -
+# which is exactly what a release that forgot public/ used to look like.
+assert_release_has_front_controller() {
+  local release_dir="$1"
+  if [[ ! -f "${release_dir}/public/index.php" ]]; then
+    die "The release in ${release_dir} has no public/index.php; the panel would answer 404 (Primary script unknown)."
+  fi
+  if [[ ! -f "${release_dir}/public/assets/panel.css" ]]; then
+    warn "The release is missing public/assets/panel.css; the panel will render without styles."
+  fi
+}
+
 deploy_panel() {
   local release_dir
   release_dir="${OH_APP_DIR}/releases/$(date '+%Y%m%d%H%M%S')"
@@ -1001,16 +1164,21 @@ deploy_panel() {
   fi
   install -d -m 0755 "$release_dir"
   fetch_release "$release_dir"
+  assert_release_has_front_controller "$release_dir"
   composer_install "$release_dir"
   install -d -m 0775 "$release_dir/var/cache" "$release_dir/var/log" "$release_dir/var/sessions"
   ln -sfn "${OH_APP_DIR}/shared/.env" "$release_dir/.env"
   ln -sfn "$release_dir" "${OH_APP_DIR}/current"
   chown -R "${OH_USER}:${OH_USER}" "$release_dir"
+  # Wrappers, not copies: /usr/local/bin/ohctl has to reach the release's vendor/
+  # directory, and a stale copy would survive --update.
   if [[ -f "$release_dir/bin/ohctl" ]]; then
-    install -m 0755 "$release_dir/bin/ohctl" "${OH_BIN}/ohctl"
+    write_ohctl_wrapper ohctl
+  else
+    warn "bin/ohctl is missing from the release; /usr/local/bin/ohctl was not installed."
   fi
   if [[ -f "$release_dir/bin/ohsite" ]]; then
-    install -m 0755 "$release_dir/bin/ohsite" "${OH_BIN}/ohsite"
+    write_ohctl_wrapper ohsite
   fi
   # keep only the five most recent releases
   find "${OH_APP_DIR}/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' \
@@ -1236,9 +1404,10 @@ write_panel_vhost() {
     "    access_log ${OH_LOG_DIR}/panel-access.log;" \
     "    error_log ${OH_LOG_DIR}/panel-error.log warn;" \
     '    client_max_body_size 512m;' \
-    '    add_header X-Frame-Options SAMEORIGIN always;' \
+    '    add_header X-Frame-Options DENY always;' \
     '    add_header X-Content-Type-Options nosniff always;' \
-    '    add_header Referrer-Policy strict-origin-when-cross-origin always;' \
+    '    add_header Referrer-Policy same-origin always;' \
+    "    add_header Content-Security-Policy \"default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\" always;" \
     '' \
     '    location / {' \
     '        try_files $uri $uri/ /index.php?$query_string;' \
@@ -1248,12 +1417,18 @@ write_panel_vhost() {
     '        include fastcgi_params;' \
     '        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;' \
     '        fastcgi_param HTTPS on;' \
+    '        fastcgi_param HTTP_PROXY "";' \
     '        fastcgi_pass unix:/run/php/openhosting.sock;' \
     '        fastcgi_read_timeout 300;' \
     '    }' \
     '' \
     '    location ~ /\.(?!well-known) {' \
     '        deny all;' \
+    '    }' \
+    '' \
+    '    location = /favicon.ico {' \
+    '        log_not_found off;' \
+    '        access_log off;' \
     '    }' \
     '}' \
     | write_file /etc/nginx/sites-available/openhosting.conf 0644
@@ -1614,6 +1789,50 @@ panel_http_code() {
     "https://127.0.0.1:${OH_PANEL_PORT}/" 2>/dev/null || true
 }
 
+# The panel vhost roots at releases/<ts>/public and falls back to /index.php.
+# A release without that file makes nginx hand PHP-FPM a SCRIPT_FILENAME that
+# does not exist: the pool logs "Primary script unknown" and every panel URL is
+# a 404. Check the deployed tree before blaming nginx or the pool.
+assert_panel_front_controller() {
+  local current="${OH_APP_DIR}/current" index="${OH_APP_DIR}/current/public/index.php"
+  [[ -f "$index" ]] \
+    || die "The panel front controller is missing at ${index}; nginx would answer 404 (Primary script unknown). Redeploy a release that ships public/index.php."
+  grep -q 'OpenHosting\\Panel\\FrontController' "$index" \
+    || die "${index} does not bootstrap OpenHosting\\Panel\\FrontController."
+  [[ -f "${current}/resources/views/layout.html.twig" ]] \
+    || die "${current}/resources/views is missing; the panel cannot render a page."
+}
+
+# /health is the cheapest proof that a request reached the panel router and not
+# just nginx, and that the release can talk to MariaDB.
+assert_panel_health() {
+  local body
+  body="$(curl -sk --max-time 10 "https://127.0.0.1:${OH_PANEL_PORT}/health" 2>/dev/null || true)"
+  grep -q '"status":"ok"' <<<"$body" \
+    || die "Panel /health did not report status=ok (response: ${body:-<empty>}); see ${OH_LOG_DIR}/panel-error.log."
+  if ! grep -q '"database":"ok"' <<<"$body"; then
+    warn "Panel /health cannot reach MariaDB; check /opt/openhosting/shared/.env and the panel database grants."
+  fi
+  ok "Panel /health reports status=ok"
+}
+
+# Follows the redirect a fresh install makes (/login -> /setup while no account
+# exists), so the same probe works before and after the administrator is
+# created - and it proves the Twig views shipped with the release.
+assert_panel_login_form() {
+  local body code
+  body="$(mktemp)"
+  code="$(curl -skL -o "$body" -w '%{http_code}' --max-time 10 \
+    "https://127.0.0.1:${OH_PANEL_PORT}/login" 2>/dev/null || true)"
+  if [[ "$code" == "200" ]] && grep -q 'name="password"' "$body"; then
+    rm -f "$body"
+    ok "Panel /login renders the sign-in form"
+    return 0
+  fi
+  rm -f "$body"
+  die "Panel /login answered HTTP ${code:-000} without a password field; see ${OH_LOG_DIR}/panel-error.log."
+}
+
 # Facts that explain a 502 on the panel port: who owns the pool socket and
 # which account nginx runs its workers as. Both are local, so the installer can
 # report them instead of leaving the operator with "Bad Gateway" and a clean log.
@@ -1706,6 +1925,7 @@ verify_installation() {
   systemctl is-active --quiet nginx || die "nginx is not running; see journalctl -u nginx"
   systemctl is-active --quiet mariadb || die "MariaDB is not running; see journalctl -u mariadb"
   systemctl is-active --quiet "php${OH_PHP_CLI}-fpm" || die "PHP-FPM ${OH_PHP_CLI} is not running"
+  assert_panel_front_controller
   # A reload is asynchronous: give nginx a moment to accept connections before
   # declaring the panel unreachable.
   code=""
@@ -1730,6 +1950,8 @@ verify_installation() {
       ;;
     *) warn "Panel responded with HTTP ${code}; check ${OH_LOG_DIR}/panel-error.log" ;;
   esac
+  assert_panel_health
+  assert_panel_login_form
   if nginx_has_http3; then
     ok "nginx $(nginx_version) supports HTTP/3 (QUIC on 443/udp)"
   else
@@ -1847,6 +2069,7 @@ run_update() {
 
 trap_handler() {
   local exit_code=$?
+  progress_abort
   error "Installer failed with exit code ${exit_code}. Full log: ${OH_LOG_FILE}"
   exit "$exit_code"
 }
@@ -1857,12 +2080,18 @@ main() {
   printf 'mode=%s dry-run=%s panel-port=%s nginx=%s valkey=%s php=%s\n' \
     "$([[ "$OH_UPDATE" == "1" ]] && echo update || echo install)" \
     "$OH_DRY_RUN" "$OH_PANEL_PORT" "$OH_NGINX_SOURCE" "$OH_VALKEY_SOURCE" "${OH_PHP_VERSIONS// /, }" >&2
+  if [[ "$OH_UPDATE" == "1" ]]; then
+    progress_begin "$OH_PROGRESS_STEPS_UPDATE"
+  else
+    progress_begin "$OH_PROGRESS_STEPS_INSTALL"
+  fi
   preflight
   if [[ "$OH_UPDATE" == "1" ]]; then
     run_update
   else
     run_install
   fi
+  progress_finish
   print_summary
   if is_dry_run; then
     info "Dry run finished; no changes were made."

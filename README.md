@@ -25,12 +25,22 @@ sha256sum -c install.sh.sha256
 sudo DB_ENGINE=MARIADB_12.3 bash install.sh
 ```
 
-Then open `https://<server-ip>:8443` and finish the setup wizard.
+Then open `https://<server-ip>:8443`, create the first administrator in the setup
+wizard and sign in. The installer ends by proving the panel answers: it checks
+`public/index.php` on disk, `GET /health` (`"status":"ok"`) and `GET /login`
+(the sign-in form renders) before it prints the URL.
 
 Serve the dashboard on a real hostname with a Let's Encrypt certificate:
 
 ```bash
 sudo ohctl panel:domain:set --domain=cp.example.com --email=you@example.com
+```
+
+Add or recover an account without a browser (the password is read from stdin,
+never argv):
+
+```bash
+printf '%s' "$OH_ADMIN_PASSWORD" | sudo ohctl user:create --username=jane --email=jane@example.com
 ```
 
 Upgrade an existing instance:
@@ -48,10 +58,11 @@ OpenHosting manages system services, firewall rules and per-site Linux users.
 ## Documentation
 
 - `docs/setup.md` — installation, upgrade and troubleshooting
-- `docs/architecture.md` — components, directories, data model
+- `docs/architecture.md` — components, directories, panel routing, data model
+- `docs/authentication.md` — sign-in, sessions, lockout and account recovery
 - `docs/cli.md` — `ohctl` and `ohsite` reference
 - `docs/site-templates.md` — vhost templates and the HTTP/3 contract
-- `docs/security.md` — privilege model, 2FA, firewall, audit
+- `docs/security.md` — privilege model, password/session rules, firewall, audit
 - `docs/backups.md` — rclone targets, retention, restore
 - `docs/testing.md` — Docker-based test workflow
 - `plans/` — implementation plans

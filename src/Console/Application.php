@@ -11,6 +11,7 @@ use OpenHosting\Console\Command\PanelDomainShowCommand;
 use OpenHosting\Console\Command\PanelDomainSyncCertificateCommand;
 use OpenHosting\Console\Command\SiteAddPhpCommand;
 use OpenHosting\Console\Command\SiteRenderCommand;
+use OpenHosting\Console\Command\UserCreateCommand;
 use Symfony\Component\Console\Application as ConsoleApplication;
 
 /**
@@ -33,6 +34,7 @@ final class Application extends ConsoleApplication
             new PanelDomainSyncCertificateCommand(),
             new SiteAddPhpCommand(),
             new SiteRenderCommand(),
+            new UserCreateCommand(),
         ]);
     }
 }

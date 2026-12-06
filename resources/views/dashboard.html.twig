@@ -1,0 +1,46 @@
+{% extends 'layout.html.twig' %}
+
+{% block content %}
+    <h1>Signed in as {{ user.username }}</h1>
+    <p class="lede">
+        This release installs and hardens the platform. Sites are still managed with
+        <code>ohctl</code>; the site wizard, TLS and backup screens come next.
+    </p>
+
+    <section class="cards">
+        <article class="card">
+            <h2>Panel</h2>
+            <dl>
+                <dt>Version</dt>
+                <dd>{{ status.version }}</dd>
+                <dt>Address</dt>
+                <dd>{{ status.panel_domain ?? 'port ' ~ status.panel_port }}</dd>
+                <dt>Hostname</dt>
+                <dd>{{ status.hostname }}</dd>
+            </dl>
+        </article>
+
+        <article class="card">
+            <h2>Runtime</h2>
+            <dl>
+                <dt>PHP</dt>
+                <dd>{{ status.php_version }}</dd>
+                <dt>Database</dt>
+                <dd><span class="state state-{{ status.database }}">{{ status.database }}</span></dd>
+                <dt>Last sign-in</dt>
+                <dd>{{ user.last_login_at ?? 'this is the first one' }}</dd>
+            </dl>
+        </article>
+
+        <article class="card">
+            <h2>Next steps</h2>
+            <ol class="steps">
+                <li>Serve the panel on a real hostname:<br>
+                    <code>sudo ohctl panel:domain:set --domain=cp.example.com --email=you@example.com</code></li>
+                <li>Add a site:<br>
+                    <code>sudo ohctl site:add:php --domain=example.com</code></li>
+                <li>If a page misbehaves, read <code>/var/log/openhosting/panel-error.log</code>.</li>
+            </ol>
+        </article>
+    </section>
+{% endblock %}

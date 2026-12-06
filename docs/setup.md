@@ -63,10 +63,24 @@ fallback engine.
    package auto-start), then reloaded once the panel vhost exists, so a host
    where services are not started by `apt` still ends up serving.
 6. Migrations, `nginx -t`, MariaDB connectivity check, `fail2ban-client -t`,
-   an HTTPS probe of the panel (a `502` prints the socket owner and the account
-   nginx runs as) and a chrony clock check, then the URL and next steps.
+   the panel front controller on disk (`public/index.php`, `resources/views`),
+   `GET /health` (`"status":"ok"`), `GET /login` (the password field renders, so
+   the views shipped), an HTTPS probe of the panel root (a `502` prints the
+   socket owner and the account nginx runs as) and a chrony clock check, then the
+   URL and next steps.
 
 Logs: `/var/log/openhosting/install.log`.
+
+The installer draws a blue progress bar on stderr while it works: one cell per
+step, `13` steps for an install and `12` for `--update`. It disappears
+completely when stderr is not a terminal (redirected output, CI), when
+`TERM=dumb`, or when `NO_COLOR` is set, so log files and `bats` keep the plain
+text they always had. `--dry-run` keeps the bar and marks every step as simulated.
+
+After the installer finishes, `https://<hostname>:8443/` opens the setup wizard
+(or the login form, on an existing installation). See
+[authentication](authentication.md) for the first account, the lockout and
+`ohctl user:create`.
 
 ## Choosing nginx
 
@@ -133,6 +147,8 @@ This is safe to run repeatedly. It adds a new release under
 
 | Symptom | Action |
 | --- | --- |
+| `Panel responded with HTTP 404` / `panel-error.log` says `Primary script unknown` | nginx pointed PHP-FPM at a `SCRIPT_FILENAME` that does not exist: the release has no `public/index.php`. `ls -l /opt/openhosting/current/public/index.php`; `install.sh` now asserts the file before it deploys and `verify_installation` fails with the path instead of a bare 404. Re-deploy with `sudo bash install.sh --update` |
+| The panel answers, but `sudo ohctl` says `OpenHosting dependencies are missing; run 'composer install'` | `/usr/local/bin/ohctl` is a stale copy that cannot reach `vendor/`. It is a wrapper now: `head -3 /usr/local/bin/ohctl` must `exec /usr/bin/php8.5 /opt/openhosting/current/bin/ohctl`. Re-run `sudo bash install.sh --update`, or check that `/opt/openhosting/current/vendor/autoload.php` exists |
 | `SQLSTATE[HY000] [1130] Host '127.0.0.1' is not allowed to connect` (or `[1045] Access denied for user 'openhosting'@'127.0.0.1'`) | The panel database account is missing its loopback TCP grant. Re-run the installer (`sudo bash install.sh` or `sudo bash install.sh --update`); it reconciles `'openhosting'@'localhost'` and `'openhosting'@'127.0.0.1'` from `/etc/openhosting/secrets/db-panel.cnf` |
 | `Panel returned HTTP 502` | nginx answered, PHP-FPM did not: the pool socket is either missing or owned by the wrong account. `ls -l /run/php/openhosting.sock` and `ps -o user= -C nginx \| sort -u` must name the same user (`nginx` for nginx.org mainline, `www-data` for the distribution package). A mismatch means `listen.owner`/`listen.group` in `/etc/php/8.5/fpm/pool.d/openhosting.conf` are stale — re-run `sudo bash install.sh --update` (it derives them from `/etc/nginx/nginx.conf`), then `systemctl restart php8.5-fpm`. Also check `journalctl -u php8.5-fpm -n 100` and `/var/log/openhosting/panel-error.log`. To repair by hand: `sudo sed -i 's/^listen.owner = .*/listen.owner = nginx/; s/^listen.group = .*/listen.group = nginx/' /etc/php/8.5/fpm/pool.d/openhosting.conf && sudo systemctl restart php8.5-fpm`, then `sudo -u nginx test -w /run/php/openhosting.sock && echo ok` |
 | Installer stops at `nginx.service is not active, cannot reload` | The unit was installed but never started (suppressed package auto-start, or a service an operator had stopped), and `systemctl reload` refuses to reload a stopped unit. The installer now uses `enable --now` plus start-or-reload and prints the journal tail on failure; on an older copy run `sudo systemctl start nginx` and `sudo bash install.sh --update` |
